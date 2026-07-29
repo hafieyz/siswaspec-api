@@ -1,0 +1,264 @@
+"""Tests for the SiswaSpecs API, run against the REAL database.
+
+Design rules borrowed from the orchestra collectors:
+  * Negative controls matter more than positive ones. A test suite that only
+    proves "the happy path works" passes identically whether the defences exist
+    or not.
+  * Every test cleans up its own rows, so the seeded 38 stay untouched.
+
+Run:
+    SISWASPEC_DSN=... python test_api.py
+"""
+import os
+import sys
+
+# Rate limits must be loosened BEFORE main is imported, because the decorators
+# read the env at import time. The rate-limit test sets its own tight limit via a
+# dedicated app instance instead.
+os.environ.setdefault('SISWASPEC_WRITE_LIMIT', '1000/minute')
+os.environ.setdefault('SISWASPEC_VOTE_LIMIT', '1000/minute')
+os.environ.setdefault('SISWASPEC_ALLOWED_ORIGINS',
+                      'https://siswaspec.netlify.app,http://localhost:8904')
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+import db  # noqa: E402
+import main  # noqa: E402
+
+client = TestClient(main.app)
+
+PASS, FAIL = [], []
+
+
+def check(name, condition, detail=''):
+    if condition:
+        PASS.append(name)
+        print(f'[PASS] {name}' + (f'  -- {detail}' if detail else ''))
+    else:
+        FAIL.append(name)
+        print(f'[FAIL] {name}  -- {detail}')
+
+
+def cleanup(ids):
+    """Remove rows this test run created."""
+    if not any(ids.values()):
+        return
+    with db.pool().connection() as conn:
+        with conn.cursor() as cur:
+            for aid in ids.get('answers', []):
+                cur.execute('delete from qa_answers where id = %s', (aid,))
+            for qid in ids.get('questions', []):
+                cur.execute('delete from qa_questions where id = %s', (qid,))
+            for sid in ids.get('submissions', []):
+                cur.execute('delete from laptop_submissions where id = %s', (sid,))
+
+
+created = {'submissions': [], 'questions': [], 'answers': []}
+
+VALID_SUB = {
+    'name': 'Test Student', 'university': 'Universiti Test',
+    'course': 'Sarjana Muda Ujian', 'courseCategory': 'CS',
+    'laptopBrand': 'TestBrand', 'laptopModel': 'TestModel-1',
+    'cpu': 'Test CPU', 'gpu': None, 'ramGb': 16, 'storageGb': 512,
+    'priceRm': 3000, 'rating': 4, 'reviewText': 'Ujian sahaja.',
+}
+
+try:
+    # ---------------------------------------------------------------- health
+    r = client.get('/health')
+    check('health returns ok', r.status_code == 200 and r.json().get('ok') is True,
+          f'status={r.status_code}')
+
+    # ----------------------------------------------------------------- reads
+    r = client.get('/api/submissions')
+    subs = r.json() if r.status_code == 200 else []
+    check('GET /api/submissions returns seeded rows',
+          r.status_code == 200 and len(subs) == 15, f'count={len(subs)}')
+    check('submission uses camelCase keys',
+          bool(subs) and 'courseCategory' in subs[0] and 'course_category' not in subs[0],
+          f'keys={sorted(subs[0].keys())[:4] if subs else None}')
+
+    r = client.get('/api/qa')
+    qa = r.json() if r.status_code == 200 else []
+    total_answers = sum(len(q['answers']) for q in qa)
+    check('GET /api/qa returns 5 questions', len(qa) == 5, f'count={len(qa)}')
+    check('GET /api/qa re-nests all 8 answers', total_answers == 8,
+          f'answers={total_answers}')
+
+    r = client.get('/api/tips')
+    check('GET /api/tips returns 6', r.status_code == 200 and len(r.json()) == 6,
+          f'count={len(r.json()) if r.status_code == 200 else "err"}')
+
+    r = client.get('/api/course-requirements')
+    check('GET /api/course-requirements returns 4',
+          r.status_code == 200 and len(r.json()) == 4,
+          f'count={len(r.json()) if r.status_code == 200 else "err"}')
+
+    # ---------------------------------------------------------------- create
+    r = client.post('/api/submissions', json=VALID_SUB)
+    ok = r.status_code == 201
+    if ok:
+        created['submissions'].append(r.json()['id'])
+    check('POST /api/submissions creates a row', ok, f'status={r.status_code}')
+
+    if ok:
+        new_id = r.json()['id']
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute('select is_seed, status, helpful_count '
+                            'from laptop_submissions where id = %s', (new_id,))
+                row = cur.fetchone()
+        check('new row has is_seed=false', row and row['is_seed'] is False,
+              f'is_seed={row["is_seed"] if row else None}')
+        check("new row has status='approved'", row and row['status'] == 'approved',
+              f'status={row["status"] if row else None}')
+
+    # -------------------------------------------------- is_seed not forgeable
+    forged = dict(VALID_SUB, is_seed=True, status='pending')
+    r = client.post('/api/submissions', json=forged)
+    if r.status_code == 201:
+        fid = r.json()['id']
+        created['submissions'].append(fid)
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute('select is_seed, status from laptop_submissions where id = %s',
+                            (fid,))
+                row = cur.fetchone()
+        check('is_seed cannot be forged via request body',
+              row and row['is_seed'] is False and row['status'] == 'approved',
+              f'is_seed={row["is_seed"]} status={row["status"]}')
+    else:
+        check('is_seed cannot be forged via request body', False,
+              f'unexpected status={r.status_code}')
+
+    # ------------------------------------------------------ validation (422)
+    bad_cases = [
+        ('rating=9', dict(VALID_SUB, rating=9)),
+        ('rating=0', dict(VALID_SUB, rating=0)),
+        ('bad category', dict(VALID_SUB, courseCategory='Nope')),
+        ('ramGb=1', dict(VALID_SUB, ramGb=1)),
+        ('priceRm=10', dict(VALID_SUB, priceRm=10)),
+        ('blank name', dict(VALID_SUB, name='   ')),
+        ('name too long', dict(VALID_SUB, name='x' * 61)),
+        ('review too long', dict(VALID_SUB, reviewText='x' * 2001)),
+        ('missing field', {k: v for k, v in VALID_SUB.items() if k != 'rating'}),
+    ]
+    rejected = 0
+    for label, payload in bad_cases:
+        rr = client.post('/api/submissions', json=payload)
+        if rr.status_code in (400, 422):
+            rejected += 1
+        else:
+            print(f'    !! {label} was ACCEPTED (status={rr.status_code})')
+            if rr.status_code == 201:
+                created['submissions'].append(rr.json()['id'])
+    check('all 9 invalid payloads rejected', rejected == len(bad_cases),
+          f'{rejected}/{len(bad_cases)} rejected')
+
+    # ------------------------------------------------------------- honeypot
+    before = len(client.get('/api/submissions').json())
+    r = client.post('/api/submissions', json=dict(VALID_SUB, website='http://spam.example'))
+    after = len(client.get('/api/submissions').json())
+    check('honeypot returns success but writes nothing',
+          r.status_code == 201 and after == before,
+          f'before={before} after={after} status={r.status_code}')
+
+    # ------------------------------------------------------------ Q&A writes
+    r = client.post('/api/qa/questions', json={
+        'questionTitle': 'Ujian soalan?', 'questionBody': 'Badan ujian.',
+        'askedBy': 'Penguji', 'courseTag': 'CS',
+    })
+    qok = r.status_code == 201
+    qid = r.json()['id'] if qok else None
+    if qok:
+        created['questions'].append(qid)
+    check('POST /api/qa/questions creates a question', qok, f'status={r.status_code}')
+
+    if qok:
+        r = client.post(f'/api/qa/{qid}/answers', json={
+            'answerBody': 'Jawapan ujian.', 'answeredBy': 'Penjawab',
+        })
+        aok = r.status_code == 201
+        if aok:
+            created['answers'].append(r.json()['id'])
+        check('POST answer to existing question works', aok, f'status={r.status_code}')
+
+    r = client.post('/api/qa/does-not-exist-at-all/answers', json={
+        'answerBody': 'Jawapan hantu.', 'answeredBy': 'Hantu',
+    })
+    check('answer to nonexistent question returns 404', r.status_code == 404,
+          f'status={r.status_code}')
+
+    # -------------------------------------------------------------- helpful
+    if created['submissions']:
+        target = created['submissions'][0]
+        r = client.post(f'/api/submissions/{target}/helpful')
+        check('helpful increments', r.status_code == 200 and r.json()['helpfulCount'] == 1,
+              f'body={r.json() if r.status_code == 200 else r.status_code}')
+    r = client.post('/api/submissions/nope-not-real/helpful')
+    check('helpful on missing submission returns 404', r.status_code == 404,
+          f'status={r.status_code}')
+
+    # ------------------------------------------------------------------ CORS
+    r = client.options('/api/submissions', headers={
+        'Origin': 'https://siswaspec.netlify.app',
+        'Access-Control-Request-Method': 'POST',
+    })
+    allowed = r.headers.get('access-control-allow-origin')
+    check('CORS allows the Netlify origin',
+          allowed == 'https://siswaspec.netlify.app', f'header={allowed}')
+
+    r = client.options('/api/submissions', headers={
+        'Origin': 'https://evil.example',
+        'Access-Control-Request-Method': 'POST',
+    })
+    denied = r.headers.get('access-control-allow-origin')
+    check('CORS does NOT echo a foreign origin', denied != 'https://evil.example',
+          f'header={denied}')
+
+    # ------------------------------------------------------------ rate limit
+    # Separate app instance with a deliberately tiny limit, since main's limits
+    # were loosened at import time for the other tests.
+    os.environ['SISWASPEC_WRITE_LIMIT'] = '3/minute'
+    for mod in ('main',):
+        sys.modules.pop(mod, None)
+    import main as main_rl  # noqa: E402
+    rl_client = TestClient(main_rl.app)
+    statuses = []
+    for i in range(6):
+        rr = rl_client.post('/api/submissions', json=VALID_SUB)
+        statuses.append(rr.status_code)
+        if rr.status_code == 201:
+            created['submissions'].append(rr.json()['id'])
+    check('rate limit blocks a burst', 429 in statuses,
+          f'statuses={statuses}')
+
+    # --------------------------------------------------------- no doc surface
+    for path in ('/docs', '/redoc', '/openapi.json'):
+        rr = client.get(path)
+        check(f'{path} is not exposed', rr.status_code == 404,
+              f'status={rr.status_code}')
+
+finally:
+    cleanup(created)
+    print(f'\ncleaned up: {sum(len(v) for v in created.values())} rows')
+    with db.pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute('select count(*) as c from laptop_submissions')
+            s = cur.fetchone()['c']
+            cur.execute('select count(*) as c from qa_questions')
+            q = cur.fetchone()['c']
+            cur.execute('select count(*) as c from qa_answers')
+            a = cur.fetchone()['c']
+    print(f'post-test counts: submissions={s} questions={q} answers={a}')
+    restored = (s == 15 and q == 5 and a == 8)
+    print('seed data intact:', 'YES' if restored else 'NO -- INVESTIGATE')
+    if not restored:
+        FAIL.append('cleanup left the DB dirty')
+
+print(f'\n{len(PASS)}/{len(PASS) + len(FAIL)} checks passed')
+if FAIL:
+    print('FAILED:')
+    for f in FAIL:
+        print('  -', f)
+    sys.exit(1)

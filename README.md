@@ -1,0 +1,81 @@
+# siswaspec-api
+
+HTTP layer over the SiswaSpecs Postgres on Railway. Exists because a browser
+cannot speak the Postgres wire protocol — `fetch()` needs something that speaks
+HTTP in front of the database.
+
+Plan: `.hermes/plans/2026-07-29_120430-siswaspec-real-database.md` §5.5
+
+## Why this is a separate repo
+
+The Railway service `siswaspec` (`c13590c1-…`) builds from the **root of
+`hafieyz/siswaspec`** with `rootDirectory: null` and `builder: RAILPACK`, and
+Netlify serves the same repo. Adding backend files there risks Railpack
+re-detecting the repo as a Python app and silently changing what that service
+deploys. Keeping the API separate also keeps `deploy_audit.py`'s 3-hop parity
+check working unchanged.
+
+## Endpoints
+
+| Method | Path | Auth |
+|---|---|---|
+| GET | `/health` | none (Railway healthcheck) |
+| GET | `/api/submissions` | none |
+| GET | `/api/qa` | none |
+| GET | `/api/tips` | none |
+| GET | `/api/course-requirements` | none |
+| POST | `/api/submissions` | none, rate-limited |
+| POST | `/api/qa/questions` | none, rate-limited |
+| POST | `/api/qa/{id}/answers` | none, rate-limited |
+| POST | `/api/submissions/{id}/helpful` | none, rate-limited |
+
+## Security posture
+
+Writes are **public and rate-limited** (decision Q2 = Option 1). There is no
+write token: a token cannot live in browser JS, so requiring one would mean only
+the owner could contribute, which defeats a community site.
+
+Defences, all pre-launch rather than post-abuse:
+
+- CORS locked to the Netlify origin exactly, never `*`
+- Per-IP rate limit on every POST, keyed off `X-Forwarded-For` (Railway proxies,
+  so without this every request looks like it came from the edge and one visitor
+  could exhaust everyone's quota)
+- Pydantic validation mirroring every DB CHECK
+- Honeypot `website` field: filled = silently accepted and dropped. Returning an
+  error would teach a bot to omit the field
+- `is_seed` and `status` are absent from all input models, so a client cannot
+  forge a demo row or self-approve
+- Parameterised SQL only
+- Generic error bodies; tracebacks logged, never serialised
+
+Reads filter `status = 'approved'` **from day one** even though everything
+defaults to `approved`. Switching on moderation later is then a default flip, not
+a change to the hot read path.
+
+## Environment
+
+| Var | Purpose |
+|---|---|
+| `DATABASE_URL` | injected on Railway via service reference → `postgres.railway.internal` |
+| `SISWASPEC_DSN` | local override, e.g. the TCP proxy URL |
+| `SISWASPEC_ALLOWED_ORIGINS` | comma-separated; defaults to the Netlify origin |
+| `SISWASPEC_WRITE_LIMIT` | default `5/minute` |
+| `SISWASPEC_VOTE_LIMIT` | default `30/minute` |
+
+`docs_url`, `redoc_url` and `openapi_url` are disabled — no schema surface for
+a prober to enumerate.
+
+## Local run
+
+```bash
+export SISWASPEC_DSN="postgresql://...proxy..."
+export SISWASPEC_ALLOWED_ORIGINS="http://localhost:8904"
+uvicorn main:app --port 8010
+```
+
+## Tests
+
+`test_api.py` runs against the real database and cleans up after itself. It
+proves the negative cases too — rate limit actually blocking, honeypot actually
+dropping, CORS actually rejecting a foreign origin, `is_seed` not forgeable.

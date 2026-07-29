@@ -1,0 +1,256 @@
+"""SiswaSpecs API — Shape C.
+
+Plan: .hermes/plans/2026-07-29_120430-siswaspec-real-database.md §5.5
+
+Security posture (Q2 = Option 1, public rate-limited writes):
+  * POST routes carry NO credential. Defence = CORS + per-IP rate limit +
+    validation + honeypot. This is an accepted risk, not a prevented one.
+  * CORS is locked to the Netlify origin exactly. Never '*'.
+  * All SQL is parameterised. No f-string SQL anywhere in this file.
+  * `is_seed` and `status` are never settable from a request body.
+  * Reads filter status='approved' from day one, so switching to moderation is a
+    default flip rather than a change in the hot path.
+  * Errors return a generic message; tracebacks are logged, never serialised.
+"""
+import logging
+import os
+import uuid
+from contextlib import asynccontextmanager
+
+import psycopg
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
+
+import db
+from models import (AnswerIn, CourseRequirementOut, QuestionIn, QuestionOut,
+                    SubmissionIn, SubmissionOut, TipOut)
+
+log = logging.getLogger('siswaspec')
+logging.basicConfig(level=logging.INFO)
+
+ALLOWED_ORIGINS = [
+    o.strip() for o in os.environ.get(
+        'SISWASPEC_ALLOWED_ORIGINS',
+        'https://siswaspec.netlify.app',
+    ).split(',') if o.strip()
+]
+
+# Trust Railway's proxy headers so the rate limiter keys on the real client IP.
+# Without this every request looks like it comes from the edge and one visitor
+# could exhaust the limit for everyone.
+def client_ip(request: Request) -> str:
+    fwd = request.headers.get('x-forwarded-for')
+    if fwd:
+        return fwd.split(',')[0].strip()
+    return get_remote_address(request)
+
+
+limiter = Limiter(key_func=client_ip, default_limits=[])
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db.pool()  # fail fast at boot if the DSN is wrong
+    log.info('pool ready; allowed origins=%s', ALLOWED_ORIGINS)
+    yield
+    if db._pool is not None:
+        db._pool.close()
+
+
+app = FastAPI(title='SiswaSpecs API', version='1.0.0', lifespan=lifespan,
+              docs_url=None, redoc_url=None, openapi_url=None)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=['GET', 'POST', 'OPTIONS'],
+    allow_headers=['Content-Type'],
+    max_age=600,
+)
+
+WRITE_LIMIT = os.environ.get('SISWASPEC_WRITE_LIMIT', '5/minute')
+VOTE_LIMIT = os.environ.get('SISWASPEC_VOTE_LIMIT', '30/minute')
+
+
+@app.exception_handler(Exception)
+async def unhandled(request: Request, exc: Exception):
+    # Log the real error; return nothing useful to a prober.
+    log.exception('unhandled error on %s %s', request.method, request.url.path)
+    return JSONResponse(status_code=500, content={'error': 'internal error'})
+
+
+def new_id(prefix: str) -> str:
+    return f'{prefix}{uuid.uuid4().hex[:12]}'
+
+
+def honeypot_tripped(payload) -> bool:
+    """A filled honeypot means a bot. Return 201-looking success and drop it.
+
+    Responding with an error teaches the bot to retry without the field.
+    """
+    return bool(getattr(payload, 'website', '').strip())
+
+
+# ----------------------------------------------------------------- health -----
+@app.get('/health')
+def health():
+    try:
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute('select 1 as ok')
+                cur.fetchone()
+        return {'ok': True}
+    except Exception:
+        log.exception('health check failed')
+        raise HTTPException(status_code=503, detail='database unavailable')
+
+
+# ------------------------------------------------------------------ reads -----
+@app.get('/api/submissions', response_model=list[SubmissionOut])
+def get_submissions():
+    with db.pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                select * from laptop_submissions
+                where status = 'approved'
+                order by created_at desc
+            """)
+            return [db.submission_out(r) for r in cur.fetchall()]
+
+
+@app.get('/api/qa', response_model=list[QuestionOut])
+def get_qa():
+    with db.pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                select * from qa_questions
+                where status = 'approved'
+                order by created_at desc
+            """)
+            questions = cur.fetchall()
+            cur.execute("""
+                select * from qa_answers
+                where status = 'approved'
+                order by created_at asc
+            """)
+            grouped: dict[str, list] = {}
+            for row in cur.fetchall():
+                grouped.setdefault(row['question_id'], []).append(db.answer_out(row))
+    return [db.question_out(q, grouped.get(q['id'], [])) for q in questions]
+
+
+@app.get('/api/tips', response_model=list[TipOut])
+def get_tips():
+    with db.pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute('select * from survival_tips order by id')
+            return [db.tip_out(r) for r in cur.fetchall()]
+
+
+@app.get('/api/course-requirements', response_model=list[CourseRequirementOut])
+def get_course_requirements():
+    with db.pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute('select * from course_requirements order by category')
+            return [db.requirement_out(r) for r in cur.fetchall()]
+
+
+# ----------------------------------------------------------------- writes -----
+@app.post('/api/submissions', status_code=201)
+@limiter.limit(WRITE_LIMIT)
+def create_submission(request: Request, payload: SubmissionIn):
+    if honeypot_tripped(payload):
+        log.info('honeypot tripped on /api/submissions from %s', client_ip(request))
+        return {'id': new_id('s'), 'accepted': True}
+
+    sid = new_id('s')
+    try:
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    insert into laptop_submissions
+                      (id, name, university, course, course_category, laptop_brand,
+                       laptop_model, cpu, gpu, ram_gb, storage_gb, price_rm,
+                       rating, review_text, helpful_count, is_seed)
+                    values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,false)
+                """, (sid, payload.name, payload.university, payload.course,
+                      payload.courseCategory, payload.laptopBrand,
+                      payload.laptopModel, payload.cpu, payload.gpu,
+                      payload.ramGb, payload.storageGb, payload.priceRm,
+                      payload.rating, payload.reviewText))
+    except psycopg.errors.CheckViolation:
+        raise HTTPException(status_code=400, detail='a field failed validation')
+    return {'id': sid, 'accepted': True}
+
+
+@app.post('/api/qa/questions', status_code=201)
+@limiter.limit(WRITE_LIMIT)
+def create_question(request: Request, payload: QuestionIn):
+    if honeypot_tripped(payload):
+        log.info('honeypot tripped on /api/qa/questions from %s', client_ip(request))
+        return {'id': new_id('q'), 'accepted': True}
+
+    qid = new_id('q')
+    try:
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    insert into qa_questions
+                      (id, question_title, question_body, asked_by, course_tag, is_seed)
+                    values (%s,%s,%s,%s,%s,false)
+                """, (qid, payload.questionTitle, payload.questionBody,
+                      payload.askedBy, payload.courseTag))
+    except psycopg.errors.CheckViolation:
+        raise HTTPException(status_code=400, detail='a field failed validation')
+    return {'id': qid, 'accepted': True}
+
+
+@app.post('/api/qa/{question_id}/answers', status_code=201)
+@limiter.limit(WRITE_LIMIT)
+def create_answer(request: Request, question_id: str, payload: AnswerIn):
+    if honeypot_tripped(payload):
+        log.info('honeypot tripped on /api/qa/answers from %s', client_ip(request))
+        return {'id': new_id('a'), 'accepted': True}
+
+    aid = new_id('a')
+    try:
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    insert into qa_answers
+                      (id, question_id, body, answered_by, is_seed)
+                    select %s, %s, %s, %s, false
+                    where exists (
+                        select 1 from qa_questions
+                        where id = %s and status = 'approved'
+                    )
+                """, (aid, question_id, payload.answerBody,
+                      payload.answeredBy, question_id))
+                if cur.rowcount == 0:
+                    raise HTTPException(status_code=404, detail='question not found')
+    except psycopg.errors.CheckViolation:
+        raise HTTPException(status_code=400, detail='a field failed validation')
+    return {'id': aid, 'accepted': True}
+
+
+@app.post('/api/submissions/{submission_id}/helpful')
+@limiter.limit(VOTE_LIMIT)
+def mark_helpful(request: Request, submission_id: str):
+    with db.pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                update laptop_submissions
+                set helpful_count = helpful_count + 1
+                where id = %s and status = 'approved'
+                returning helpful_count
+            """, (submission_id,))
+            row = cur.fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail='submission not found')
+    return {'helpfulCount': row['helpful_count']}
