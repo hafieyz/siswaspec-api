@@ -77,6 +77,32 @@ app.add_middleware(
 WRITE_LIMIT = os.environ.get('SISWASPEC_WRITE_LIMIT', '5/minute')
 VOTE_LIMIT = os.environ.get('SISWASPEC_VOTE_LIMIT', '30/minute')
 
+# Coarse ceiling across ALL clients combined, independent of per-IP limits.
+#
+# WHY THIS EXISTS: client_ip() trusts the leftmost X-Forwarded-For entry.
+# Proxies APPEND, so a client-supplied XFF should land leftmost and win --
+# meaning a rotating fake IP ought to reset the per-IP bucket every request.
+# A live probe showed it does NOT work today: rotating 203.0.113.x produced
+# [201 x5, 429, 429, 429], identical to the no-XFF control. Railway's edge is
+# evidently overwriting the header.
+#
+# But that is PLATFORM behaviour this code does not own and cannot enforce. If
+# Railway changes it, or this service moves behind a different proxy, the per-IP
+# limit silently becomes useless and public writes have no defence left. This
+# global cap is the floor that survives that change: it cannot be bypassed by
+# forging any header, because it does not read one.
+#
+# Sized to be invisible to real traffic (a community site of this size will not
+# see 60 writes a minute across all visitors) while capping a determined
+# spammer's throughput even in the worst case.
+GLOBAL_WRITE_LIMIT = os.environ.get('SISWASPEC_GLOBAL_WRITE_LIMIT', '60/minute')
+
+# Implemented as a second decorator on the SAME limiter with a constant key,
+# rather than a second Limiter instance. Two instances would each want their own
+# app.state registration and only one RateLimitExceeded handler would be active,
+# so the other's 429 would surface as an unhandled 500.
+GLOBAL_KEY = lambda request: 'global'  # noqa: E731 - intentional constant key
+
 
 @app.exception_handler(Exception)
 async def unhandled(request: Request, exc: Exception):
@@ -164,6 +190,7 @@ def get_course_requirements():
 # ----------------------------------------------------------------- writes -----
 @app.post('/api/submissions', status_code=201)
 @limiter.limit(WRITE_LIMIT)
+@limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
 def create_submission(request: Request, payload: SubmissionIn):
     if honeypot_tripped(payload):
         log.info('honeypot tripped on /api/submissions from %s', client_ip(request))
@@ -191,6 +218,7 @@ def create_submission(request: Request, payload: SubmissionIn):
 
 @app.post('/api/qa/questions', status_code=201)
 @limiter.limit(WRITE_LIMIT)
+@limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
 def create_question(request: Request, payload: QuestionIn):
     if honeypot_tripped(payload):
         log.info('honeypot tripped on /api/qa/questions from %s', client_ip(request))
@@ -213,6 +241,7 @@ def create_question(request: Request, payload: QuestionIn):
 
 @app.post('/api/qa/{question_id}/answers', status_code=201)
 @limiter.limit(WRITE_LIMIT)
+@limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
 def create_answer(request: Request, question_id: str, payload: AnswerIn):
     if honeypot_tripped(payload):
         log.info('honeypot tripped on /api/qa/answers from %s', client_ip(request))

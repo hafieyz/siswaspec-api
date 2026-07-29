@@ -239,6 +239,47 @@ try:
         check(f'{path} is not exposed', rr.status_code == 404,
               f'status={rr.status_code}')
 
+    # --------------------------------------------- global limit vs XFF spoof
+    # The per-IP limit reads the leftmost X-Forwarded-For, which a client can
+    # supply. The global cap must hold even when the per-IP bucket is defeated,
+    # so this rotates a fake IP on EVERY request -- the exact bypass the global
+    # limit exists to survive. Uses TestClient, so no real proxy interferes and
+    # the spoof genuinely reaches client_ip().
+    os.environ['SISWASPEC_WRITE_LIMIT'] = '1000/minute'
+    os.environ['SISWASPEC_GLOBAL_WRITE_LIMIT'] = '4/minute'
+    for mod in ('main',):
+        sys.modules.pop(mod, None)
+    import main as main_gl  # noqa: E402
+    gl_client = TestClient(main_gl.app)
+    gl_statuses = []
+    for i in range(8):
+        rr = gl_client.post('/api/submissions', json=VALID_SUB,
+                            headers={'X-Forwarded-For': f'198.51.100.{i + 1}'})
+        gl_statuses.append(rr.status_code)
+        if rr.status_code == 201:
+            created['submissions'].append(rr.json()['id'])
+    check('global cap holds despite a rotating spoofed XFF',
+          429 in gl_statuses and gl_statuses.count(201) <= 4,
+          f'statuses={gl_statuses}')
+
+    # Control: prove the spoof really does defeat the PER-IP limit, so the test
+    # above is meaningful rather than accidentally passing.
+    os.environ['SISWASPEC_WRITE_LIMIT'] = '2/minute'
+    os.environ['SISWASPEC_GLOBAL_WRITE_LIMIT'] = '1000/minute'
+    for mod in ('main',):
+        sys.modules.pop(mod, None)
+    import main as main_pi  # noqa: E402
+    pi_client = TestClient(main_pi.app)
+    pi_spoofed = []
+    for i in range(6):
+        rr = pi_client.post('/api/submissions', json=VALID_SUB,
+                            headers={'X-Forwarded-For': f'203.0.113.{i + 50}'})
+        pi_spoofed.append(rr.status_code)
+        if rr.status_code == 201:
+            created['submissions'].append(rr.json()['id'])
+    check('per-IP limit IS defeated by a rotating XFF (why the global cap exists)',
+          429 not in pi_spoofed, f'statuses={pi_spoofed}')
+
 finally:
     cleanup(created)
     print(f'\ncleaned up: {sum(len(v) for v in created.values())} rows')
