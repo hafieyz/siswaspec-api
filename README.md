@@ -74,6 +74,20 @@ export SISWASPEC_ALLOWED_ORIGINS="http://localhost:8904"
 uvicorn main:app --port 8010
 ```
 
+## Migrations
+
+SQL files in `migrations/` are applied by hand, once, in date order:
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/<file>.sql
+```
+
+Each file is idempotent and runs in a single transaction.
+
+| File | What it does |
+|---|---|
+| `2026-12-03_course_requirements_v2.sql` | Adds `typical_software`, `supported_os`, `source_urls` to `course_requirements` and 4 new categories (draft: `docs/course-requirements-v2.md`) |
+
 ## Tests
 
 `test_api.py` runs against the real database and cleans up after itself. It

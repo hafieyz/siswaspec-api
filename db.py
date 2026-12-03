@@ -100,4 +100,10 @@ def requirement_out(r: dict) -> dict:
         'needsDiscreteGpu': r['needs_discrete_gpu'],
         'minStorageGb': r['min_storage_gb'],
         'description': r['description'],
+        # v2 columns. .get() keeps this working against a database where the
+        # migration hasn't run yet: the old fields are served unchanged and the
+        # new ones come back empty rather than raising KeyError.
+        'typicalSoftware': list(r.get('typical_software') or []),
+        'supportedOs': list(r.get('supported_os') or []),
+        'sourceUrls': list(r.get('source_urls') or []),
     }
