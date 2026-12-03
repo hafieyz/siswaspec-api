@@ -12,7 +12,10 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-CourseCategory = Literal['CS', 'Engineering', 'Art-Design', 'Business-Humanities']
+# The 8 categories of course_requirements v2. Reviews in the 4 newer ones fill
+# the gaps the AI advisor and Quick Match currently cover from specs only.
+CourseCategory = Literal['CS', 'Data-Science-AI', 'Engineering', 'Architecture', 'Art-Design',
+                         'Multimedia-Film', 'Health-Medicine', 'Business-Humanities']
 TipCategory = Literal['CS', 'Engineering', 'Art-Design', 'Business-Humanities', 'General']
 
 
