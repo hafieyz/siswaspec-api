@@ -178,6 +178,22 @@ try:
     check('all 9 invalid payloads rejected', rejected == len(bad_cases),
           f'{rejected}/{len(bad_cases)} rejected')
 
+    # ------------------------------------------ every category can be reviewed
+    # The site's Kongsi select offers every course_requirements category, so a
+    # review in each one must be accepted end to end: by the request model AND
+    # by the database (this also catches a CHECK constraint left on 4 values).
+    cats = [c['category'] for c in client.get('/api/course-requirements').json()]
+    accepted = []
+    for cat in cats:
+        rr = client.post('/api/submissions', json=dict(VALID_SUB, courseCategory=cat))
+        if rr.status_code == 201:
+            created['submissions'].append(rr.json()['id'])
+            accepted.append(cat)
+        else:
+            print(f'    !! {cat} was REJECTED (status={rr.status_code})')
+    check('a review is accepted in every course_requirements category',
+          len(cats) == 8 and accepted == cats, f'{len(accepted)}/{len(cats)} accepted: {cats}')
+
     # ------------------------------------------------------------- honeypot
     before = len(client.get('/api/submissions').json())
     r = client.post('/api/submissions', json=dict(VALID_SUB, website='http://spam.example'))
