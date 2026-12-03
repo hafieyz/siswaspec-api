@@ -140,3 +140,6 @@ class CourseRequirementOut(BaseModel):
     needsDiscreteGpu: bool
     minStorageGb: int
     description: str
+    typicalSoftware: list[str] = []
+    supportedOs: list[str] = []
+    sourceUrls: list[str] = []

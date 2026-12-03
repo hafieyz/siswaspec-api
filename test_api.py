@@ -90,9 +90,32 @@ try:
           f'count={len(r.json()) if r.status_code == 200 else "err"}')
 
     r = client.get('/api/course-requirements')
-    check('GET /api/course-requirements returns 4',
-          r.status_code == 200 and len(r.json()) == 4,
-          f'count={len(r.json()) if r.status_code == 200 else "err"}')
+    reqs = {x['category']: x for x in r.json()} if r.status_code == 200 else {}
+    check('GET /api/course-requirements returns 8',
+          len(reqs) == 8, f'categories={sorted(reqs)}')
+    check('original 4 categories still present',
+          {'CS', 'Engineering', 'Art-Design', 'Business-Humanities'} <= set(reqs),
+          f'categories={sorted(reqs)}')
+    # Backward compatibility: v1 fields and minimums unchanged, except the
+    # owner-approved Art-Design GPU change (no discrete GPU required).
+    v1 = {'CS': (16, False, 512), 'Engineering': (16, True, 512),
+          'Art-Design': (16, False, 512), 'Business-Humanities': (8, False, 256)}
+    v1_ok = all(
+        cat in reqs and (reqs[cat]['minRamGb'], reqs[cat]['needsDiscreteGpu'],
+                         reqs[cat]['minStorageGb']) == vals
+        and isinstance(reqs[cat]['description'], str)
+        for cat, vals in v1.items())
+    check('original 4 minimums as approved', v1_ok)
+    os_names = {'windows', 'macos', 'chromeos', 'linux'}
+    v2_ok = bool(reqs) and all(
+        x['typicalSoftware'] and x['sourceUrls']
+        and x['supportedOs'] and set(x['supportedOs']) <= os_names
+        for x in reqs.values())
+    check('every category has software, valid OS list and sources', v2_ok)
+    check('Windows-only categories exclude macOS',
+          all(reqs.get(c, {}).get('supportedOs') == ['windows']
+              for c in ('Engineering', 'Architecture')),
+          f"eng={reqs.get('Engineering', {}).get('supportedOs')}")
 
     # ---------------------------------------------------------------- create
     r = client.post('/api/submissions', json=VALID_SUB)
