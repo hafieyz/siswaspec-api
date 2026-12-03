@@ -1,8 +1,10 @@
 -- Course requirements v2 (AI advisor spec, decisions Q2/Q17/Q18/Q23).
 --
 -- Adds typical software, supported operating systems and source links to each
--- category, and adds 4 new categories. The numeric minimums of the existing 4
--- rows are left exactly as they are, so nothing the site already shows changes.
+-- category, and adds 4 new categories. The numeric minimums of the existing
+-- rows are left as they are, with one owner-approved exception: Art-Design no
+-- longer requires a discrete GPU (Photoshop, Illustrator and Figma run well on
+-- integrated graphics and Apple silicon).
 --
 -- Safe to re-run: every step is idempotent. Runs in one transaction, so a
 -- failure leaves the table untouched.
@@ -42,8 +44,8 @@ begin
     end loop;
 end $$;
 
--- Desired rows. Existing categories keep their current numeric minimums:
--- for those rows only the three new columns are written.
+-- Desired rows. For existing categories only the three new columns are
+-- written, except the Art-Design update below.
 create temporary table _req (
     category           text primary key,
     min_ram_gb         int,
@@ -75,8 +77,8 @@ insert into _req values
  array['windows'],
  array['https://www.autodesk.com/products/revit/product-details',
        'https://www.autodesk.com/blogs/aec/2025/04/09/accelerated-graphics-tech-preview-revit-2026/']),
-('Art-Design', 16, true, 512,
- 'GPU dan skrin warna tepat untuk kerja kreatif',
+('Art-Design', 16, false, 512,
+ 'RAM 16GB dan skrin warna tepat untuk kerja kreatif; grafik terbina atau Apple silicon mencukupi',
  array['Photoshop', 'Illustrator', 'InDesign', 'Figma'],
  array['windows', 'macos'],
  array['https://helpx.adobe.com/photoshop/system-requirements.html']),
@@ -104,7 +106,14 @@ insert into _req values
  array['https://support.microsoft.com/en-us/office/system-requirements/system-requirements-for-microsoft-365-for-home-use',
        'https://it.cornell.edu/software-licensing/spss-licensing']);
 
--- Existing rows: write only the new columns.
+-- Owner-approved change to an existing row (decision 2026-12-03, flag 1).
+update course_requirements cr
+set needs_discrete_gpu = r.needs_discrete_gpu,
+    description        = r.description
+from _req r
+where cr.category = r.category and r.category = 'Art-Design';
+
+-- Existing rows: write the new columns.
 update course_requirements cr
 set typical_software = r.typical_software,
     supported_os     = r.supported_os,

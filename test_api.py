@@ -96,15 +96,16 @@ try:
     check('original 4 categories still present',
           {'CS', 'Engineering', 'Art-Design', 'Business-Humanities'} <= set(reqs),
           f'categories={sorted(reqs)}')
-    # Backward compatibility: v1 fields and the v1 minimums must be unchanged.
+    # Backward compatibility: v1 fields and minimums unchanged, except the
+    # owner-approved Art-Design GPU change (no discrete GPU required).
     v1 = {'CS': (16, False, 512), 'Engineering': (16, True, 512),
-          'Art-Design': (16, True, 512), 'Business-Humanities': (8, False, 256)}
+          'Art-Design': (16, False, 512), 'Business-Humanities': (8, False, 256)}
     v1_ok = all(
         cat in reqs and (reqs[cat]['minRamGb'], reqs[cat]['needsDiscreteGpu'],
                          reqs[cat]['minStorageGb']) == vals
         and isinstance(reqs[cat]['description'], str)
         for cat, vals in v1.items())
-    check('v1 minimums unchanged for the original 4', v1_ok)
+    check('original 4 minimums as approved', v1_ok)
     os_names = {'windows', 'macos', 'chromeos', 'linux'}
     v2_ok = bool(reqs) and all(
         x['typicalSoftware'] and x['sourceUrls']
