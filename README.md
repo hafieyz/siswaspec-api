@@ -46,6 +46,8 @@ Defences, all pre-launch rather than post-abuse:
   error would teach a bot to omit the field
 - `is_seed` and `status` are absent from all input models, so a client cannot
   forge a demo row or self-approve
+- Sample rows (`is_seed = true`) are never served: reads, helpful votes and new
+  answers act as if they don't exist. They stay in the database
 - Parameterised SQL only
 - Generic error bodies; tracebacks logged, never serialised
 
