@@ -138,13 +138,15 @@ def health():
 
 
 # ------------------------------------------------------------------ reads -----
+# Sample rows (is_seed) stay in the database but are never served: the site
+# shows only what real people sent (site repo, docs/specs/real-data-only.md).
 @app.get('/api/submissions', response_model=list[SubmissionOut])
 def get_submissions():
     with db.pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute("""
                 select * from laptop_submissions
-                where status = 'approved'
+                where status = 'approved' and not is_seed
                 order by created_at desc
             """)
             return [db.submission_out(r) for r in cur.fetchall()]
@@ -156,13 +158,13 @@ def get_qa():
         with conn.cursor() as cur:
             cur.execute("""
                 select * from qa_questions
-                where status = 'approved'
+                where status = 'approved' and not is_seed
                 order by created_at desc
             """)
             questions = cur.fetchall()
             cur.execute("""
                 select * from qa_answers
-                where status = 'approved'
+                where status = 'approved' and not is_seed
                 order by created_at asc
             """)
             grouped: dict[str, list] = {}
@@ -257,7 +259,7 @@ def create_answer(request: Request, question_id: str, payload: AnswerIn):
                     select %s, %s, %s, %s, false
                     where exists (
                         select 1 from qa_questions
-                        where id = %s and status = 'approved'
+                        where id = %s and status = 'approved' and not is_seed
                     )
                 """, (aid, question_id, payload.answerBody,
                       payload.answeredBy, question_id))
@@ -276,7 +278,7 @@ def mark_helpful(request: Request, submission_id: str):
             cur.execute("""
                 update laptop_submissions
                 set helpful_count = helpful_count + 1
-                where id = %s and status = 'approved'
+                where id = %s and status = 'approved' and not is_seed
                 returning helpful_count
             """, (submission_id,))
             row = cur.fetchone()

@@ -4,7 +4,7 @@ Design rules borrowed from the orchestra collectors:
   * Negative controls matter more than positive ones. A test suite that only
     proves "the happy path works" passes identically whether the defences exist
     or not.
-  * Every test cleans up its own rows, so the seeded 38 stay untouched.
+  * Every test cleans up its own rows, so the seed rows stay untouched.
 
 Run:
     SISWASPEC_DSN=... python test_api.py
@@ -55,6 +55,20 @@ def cleanup(ids):
 
 created = {'submissions': [], 'questions': [], 'answers': []}
 
+
+def seed_counts():
+    with db.pool().connection() as conn:
+        with conn.cursor() as cur:
+            out = {}
+            for t in ('laptop_submissions', 'qa_questions', 'qa_answers'):
+                cur.execute(f'select count(*) as c from {t} where is_seed')
+                out[t] = cur.fetchone()['c']
+            return out
+
+
+# Seed rows are hidden, never deleted: the same count must be there afterwards.
+SEED_BEFORE = seed_counts()
+
 VALID_SUB = {
     'name': 'Test Student', 'university': 'Universiti Test',
     'course': 'Sarjana Muda Ujian', 'courseCategory': 'CS',
@@ -70,20 +84,36 @@ try:
           f'status={r.status_code}')
 
     # ----------------------------------------------------------------- reads
+    # Sample rows (is_seed) stay in the database but are never served
+    # (docs/specs/real-data-only.md in the site repo).
+    def seed_ids(table):
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f'select id from {table} where is_seed')
+                return {row['id'] for row in cur.fetchall()}
+
+    seed_subs = seed_ids('laptop_submissions')
+    seed_qs = seed_ids('qa_questions')
+    seed_as = seed_ids('qa_answers')
+    check('seed rows are still in the database (nothing deleted)',
+          len(seed_subs) > 0 and len(seed_qs) > 0,
+          f'subs={len(seed_subs)} questions={len(seed_qs)} answers={len(seed_as)}')
+
     r = client.get('/api/submissions')
     subs = r.json() if r.status_code == 200 else []
-    check('GET /api/submissions returns seeded rows',
-          r.status_code == 200 and len(subs) == 15, f'count={len(subs)}')
-    check('submission uses camelCase keys',
-          bool(subs) and 'courseCategory' in subs[0] and 'course_category' not in subs[0],
-          f'keys={sorted(subs[0].keys())[:4] if subs else None}')
+    check('GET /api/submissions returns 200', r.status_code == 200, f'status={r.status_code}')
+    check('GET /api/submissions never returns a seed row',
+          not any(s['isSeed'] for s in subs) and not ({s['id'] for s in subs} & seed_subs),
+          f'count={len(subs)}')
 
     r = client.get('/api/qa')
     qa = r.json() if r.status_code == 200 else []
-    total_answers = sum(len(q['answers']) for q in qa)
-    check('GET /api/qa returns 5 questions', len(qa) == 5, f'count={len(qa)}')
-    check('GET /api/qa re-nests all 8 answers', total_answers == 8,
-          f'answers={total_answers}')
+    check('GET /api/qa never returns a seed question',
+          r.status_code == 200 and not any(q['isSeed'] for q in qa)
+          and not ({q['id'] for q in qa} & seed_qs), f'count={len(qa)}')
+    answer_ids = {a['id'] for q in qa for a in q['answers']}
+    check('GET /api/qa never returns a seed answer', not (answer_ids & seed_as),
+          f'answers={len(answer_ids)}')
 
     r = client.get('/api/tips')
     check('GET /api/tips returns 6', r.status_code == 200 and len(r.json()) == 6,
@@ -133,6 +163,10 @@ try:
                 row = cur.fetchone()
         check('new row has is_seed=false', row and row['is_seed'] is False,
               f'is_seed={row["is_seed"] if row else None}')
+        listed = [x for x in client.get('/api/submissions').json() if x['id'] == new_id]
+        check('a new review is listed, with camelCase keys',
+              bool(listed) and 'courseCategory' in listed[0] and 'course_category' not in listed[0],
+              f'listed={bool(listed)}')
         check("new row has status='approved'", row and row['status'] == 'approved',
               f'status={row["status"] if row else None}')
 
@@ -237,6 +271,18 @@ try:
     r = client.post('/api/submissions/nope-not-real/helpful')
     check('helpful on missing submission returns 404', r.status_code == 404,
           f'status={r.status_code}')
+    if seed_subs:
+        r = client.post(f'/api/submissions/{next(iter(seed_subs))}/helpful')
+        check('helpful on a hidden seed review returns 404', r.status_code == 404,
+              f'status={r.status_code}')
+    if seed_qs:
+        r = client.post(f'/api/qa/{next(iter(seed_qs))}/answers', json={
+            'answerBody': 'Jawapan kepada soalan tersembunyi.', 'answeredBy': 'Penguji',
+        })
+        if r.status_code == 201:
+            created['answers'].append(r.json()['id'])
+        check('answer to a hidden seed question returns 404', r.status_code == 404,
+              f'status={r.status_code}')
 
     # ------------------------------------------------------------------ CORS
     r = client.options('/api/submissions', headers={
@@ -324,14 +370,12 @@ finally:
     print(f'\ncleaned up: {sum(len(v) for v in created.values())} rows')
     with db.pool().connection() as conn:
         with conn.cursor() as cur:
-            cur.execute('select count(*) as c from laptop_submissions')
-            s = cur.fetchone()['c']
-            cur.execute('select count(*) as c from qa_questions')
-            q = cur.fetchone()['c']
-            cur.execute('select count(*) as c from qa_answers')
-            a = cur.fetchone()['c']
-    print(f'post-test counts: submissions={s} questions={q} answers={a}')
-    restored = (s == 15 and q == 5 and a == 8)
+            counts = {}
+            for t in ('laptop_submissions', 'qa_questions', 'qa_answers'):
+                cur.execute(f'select count(*) filter (where is_seed) as seed, count(*) as total from {t}')
+                counts[t] = cur.fetchone()
+    print('post-test counts: ' + ' '.join(f"{t}={c['total']} (seed {c['seed']})" for t, c in counts.items()))
+    restored = {t: c['seed'] for t, c in counts.items()} == SEED_BEFORE
     print('seed data intact:', 'YES' if restored else 'NO -- INVESTIGATE')
     if not restored:
         FAIL.append('cleanup left the DB dirty')
