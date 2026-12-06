@@ -18,7 +18,8 @@ import sys
 os.environ.setdefault('SISWASPEC_WRITE_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_VOTE_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_ALLOWED_ORIGINS',
-                      'https://siswaspec.netlify.app,http://localhost:8904')
+                      'https://siswaspecs.com,https://siswaspec.netlify.app,'
+                      'http://localhost:8904')
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -292,6 +293,14 @@ try:
     allowed = r.headers.get('access-control-allow-origin')
     check('CORS allows the Netlify origin',
           allowed == 'https://siswaspec.netlify.app', f'header={allowed}')
+
+    r = client.options('/api/submissions', headers={
+        'Origin': 'https://siswaspecs.com',
+        'Access-Control-Request-Method': 'POST',
+    })
+    allowed = r.headers.get('access-control-allow-origin')
+    check('CORS allows the siswaspecs.com origin',
+          allowed == 'https://siswaspecs.com', f'header={allowed}')
 
     r = client.options('/api/submissions', headers={
         'Origin': 'https://evil.example',

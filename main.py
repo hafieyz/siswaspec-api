@@ -35,7 +35,9 @@ logging.basicConfig(level=logging.INFO)
 ALLOWED_ORIGINS = [
     o.strip() for o in os.environ.get(
         'SISWASPEC_ALLOWED_ORIGINS',
-        'https://siswaspec.netlify.app',
+        # The primary domain, its www alias, and the old Netlify address,
+        # which now redirects to the primary domain.
+        'https://siswaspecs.com,https://www.siswaspecs.com,https://siswaspec.netlify.app',
     ).split(',') if o.strip()
 ]
 
