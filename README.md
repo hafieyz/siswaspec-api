@@ -61,7 +61,7 @@ a change to the hot read path.
 |---|---|
 | `DATABASE_URL` | injected on Railway via service reference → `postgres.railway.internal` |
 | `SISWASPEC_DSN` | local override, e.g. the TCP proxy URL |
-| `SISWASPEC_ALLOWED_ORIGINS` | comma-separated; defaults to the Netlify origin |
+| `SISWASPEC_ALLOWED_ORIGINS` | comma-separated; defaults to siswaspecs.com, www.siswaspecs.com and the old Netlify address |
 | `SISWASPEC_WRITE_LIMIT` | default `5/minute` |
 | `SISWASPEC_VOTE_LIMIT` | default `30/minute` |
 
