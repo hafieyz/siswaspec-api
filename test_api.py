@@ -1,4 +1,5 @@
-"""Tests for the SiswaSpecs API, run against the REAL database.
+"""Tests for the SiswaSpecs API, run against a real Postgres (use dev/test-local.sh
+for a throwaway one; never point this at production).
 
 Design rules borrowed from the orchestra collectors:
   * Negative controls matter more than positive ones. A test suite that only
@@ -7,7 +8,7 @@ Design rules borrowed from the orchestra collectors:
   * Every test cleans up its own rows, so the seed rows stay untouched.
 
 Run:
-    SISWASPEC_DSN=... python test_api.py
+    dev/test-local.sh
 """
 import os
 import sys
@@ -269,6 +270,18 @@ try:
         r = client.post(f'/api/submissions/{target}/helpful')
         check('helpful increments', r.status_code == 200 and r.json()['helpfulCount'] == 1,
               f'body={r.json() if r.status_code == 200 else r.status_code}')
+        # The site un-votes locally and may send the vote again; that must not
+        # count twice, and must not look like an error (the site rolls back
+        # and shows a toast on any non-2xx).
+        r = client.post(f'/api/submissions/{target}/helpful')
+        check('a repeat vote from the same visitor is not counted again',
+              r.status_code == 200 and r.json()['helpfulCount'] == 1,
+              f'body={r.json() if r.status_code == 200 else r.status_code}')
+        r = client.post(f'/api/submissions/{target}/helpful',
+                        headers={'X-Forwarded-For': '192.0.2.77'})
+        check('a vote from another visitor still counts',
+              r.status_code == 200 and r.json()['helpfulCount'] == 2,
+              f'body={r.json() if r.status_code == 200 else r.status_code}')
     r = client.post('/api/submissions/nope-not-real/helpful')
     check('helpful on missing submission returns 404', r.status_code == 404,
           f'status={r.status_code}')
@@ -373,6 +386,21 @@ try:
             created['submissions'].append(rr.json()['id'])
     check('per-IP limit IS defeated by a rotating XFF (why the global cap exists)',
           429 not in pi_spoofed, f'statuses={pi_spoofed}')
+
+    # ------------------------------------------- global vote cap vs XFF spoof
+    # Votes had only a per-IP limit, so a rotating fake IP could pump one
+    # review's count without end. The global vote cap reads no header.
+    os.environ['SISWASPEC_GLOBAL_VOTE_LIMIT'] = '3/minute'
+    for mod in ('main',):
+        sys.modules.pop(mod, None)
+    import main as main_gv  # noqa: E402
+    gv_client = TestClient(main_gv.app)
+    vote_target = created['submissions'][1]
+    gv_statuses = [gv_client.post(f'/api/submissions/{vote_target}/helpful',
+                                  headers={'X-Forwarded-For': f'198.51.100.{i + 100}'}).status_code
+                   for i in range(6)]
+    check('global vote cap holds despite a rotating spoofed XFF',
+          gv_statuses.count(200) == 3 and 429 in gv_statuses, f'statuses={gv_statuses}')
 
 finally:
     cleanup(created)

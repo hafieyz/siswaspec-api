@@ -41,6 +41,10 @@ Defences, all pre-launch rather than post-abuse:
 - Per-IP rate limit on every POST, keyed off `X-Forwarded-For` (Railway proxies,
   so without this every request looks like it came from the edge and one visitor
   could exhaust everyone's quota)
+- A global cap on writes and on helpful votes that reads no header, so a forged
+  `X-Forwarded-For` cannot get past it
+- One counted helpful vote per visitor per review per day (held in memory as a
+  hash of IP and review id; a repeat gets 200 with the unchanged count)
 - Pydantic validation mirroring every DB CHECK
 - Honeypot `website` field: filled = silently accepted and dropped. Returning an
   error would teach a bot to omit the field
@@ -64,6 +68,8 @@ a change to the hot read path.
 | `SISWASPEC_ALLOWED_ORIGINS` | comma-separated; defaults to siswaspecs.com, www.siswaspecs.com and the old Netlify address |
 | `SISWASPEC_WRITE_LIMIT` | default `5/minute` |
 | `SISWASPEC_VOTE_LIMIT` | default `30/minute` |
+| `SISWASPEC_GLOBAL_WRITE_LIMIT` | all visitors together, default `60/minute` |
+| `SISWASPEC_GLOBAL_VOTE_LIMIT` | all visitors together, default `120/minute` |
 
 `docs_url`, `redoc_url` and `openapi_url` are disabled — no schema surface for
 a prober to enumerate.
@@ -92,6 +98,16 @@ Each file is idempotent and runs in a single transaction.
 
 ## Tests
 
-`test_api.py` runs against the real database and cleans up after itself. It
-proves the negative cases too — rate limit actually blocking, honeypot actually
+Run the tests against a throwaway local Postgres, never the real database:
+
+```bash
+dev/test-local.sh
+```
+
+It needs the Postgres binaries (14 or later) and `requirements.txt`. It builds
+a fresh database from `dev/schema.sql` (rebuilt from the code, since the
+original production schema is not in this repo) plus every migration, runs
+`test_api.py`, and deletes it all afterwards.
+
+`test_api.py` cleans up after itself. It proves the negative cases too — rate limit actually blocking, honeypot actually
 dropping, CORS actually rejecting a foreign origin, `is_seed` not forgeable.

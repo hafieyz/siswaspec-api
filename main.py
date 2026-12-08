@@ -12,10 +12,13 @@ Security posture (Q2 = Option 1, public rate-limited writes):
     default flip rather than a change in the hot path.
   * Errors return a generic message; tracebacks are logged, never serialised.
 """
+import hashlib
 import logging
 import os
+import threading
 import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
@@ -104,6 +107,41 @@ GLOBAL_WRITE_LIMIT = os.environ.get('SISWASPEC_GLOBAL_WRITE_LIMIT', '60/minute')
 # app.state registration and only one RateLimitExceeded handler would be active,
 # so the other's 429 would surface as an unhandled 500.
 GLOBAL_KEY = lambda request: 'global'  # noqa: E731 - intentional constant key
+
+# Helpful votes get the same kind of floor: a global cap no forged header can
+# reset (site audit, 2026-12-08). Sized well above real traffic.
+GLOBAL_VOTE_LIMIT = os.environ.get('SISWASPEC_GLOBAL_VOTE_LIMIT', '120/minute')
+GLOBAL_VOTE_KEY = lambda request: 'global-vote'  # noqa: E731 - intentional constant key
+
+# One counted vote per visitor per review per Malaysian day. A repeat is not an
+# error: the site un-votes locally (there is no un-vote endpoint) and may send
+# the vote again, and it rolls back and shows a toast on any non-2xx. So a
+# repeat gets 200 with the unchanged count.
+#
+# Held in memory, keyed by a hash of IP + review id, never the IP itself; it
+# resets on restart and is cleared if it grows past VOTE_SEEN_MAX, so the worst
+# case is an occasional extra vote. Fine for one instance; several instances
+# would each keep their own set.
+MYT = timezone(timedelta(hours=8))
+VOTE_SEEN_MAX = 50_000
+_votes_seen: dict[str, str] = {}
+_votes_lock = threading.Lock()
+
+
+def _vote_key(ip: str, submission_id: str) -> str:
+    return hashlib.sha256(f'{ip}|{submission_id}'.encode()).hexdigest()[:24]
+
+
+def already_voted_today(ip: str, submission_id: str) -> bool:
+    with _votes_lock:
+        return _votes_seen.get(_vote_key(ip, submission_id)) == datetime.now(MYT).date().isoformat()
+
+
+def remember_vote(ip: str, submission_id: str) -> None:
+    with _votes_lock:
+        if len(_votes_seen) >= VOTE_SEEN_MAX:
+            _votes_seen.clear()
+        _votes_seen[_vote_key(ip, submission_id)] = datetime.now(MYT).date().isoformat()
 
 
 @app.exception_handler(Exception)
@@ -274,16 +312,27 @@ def create_answer(request: Request, question_id: str, payload: AnswerIn):
 
 @app.post('/api/submissions/{submission_id}/helpful')
 @limiter.limit(VOTE_LIMIT)
+@limiter.limit(GLOBAL_VOTE_LIMIT, key_func=GLOBAL_VOTE_KEY)
 def mark_helpful(request: Request, submission_id: str):
+    ip = client_ip(request)
+    repeat = already_voted_today(ip, submission_id)
     with db.pool().connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("""
-                update laptop_submissions
-                set helpful_count = helpful_count + 1
-                where id = %s and status = 'approved' and not is_seed
-                returning helpful_count
-            """, (submission_id,))
+            if repeat:
+                cur.execute("""
+                    select helpful_count from laptop_submissions
+                    where id = %s and status = 'approved' and not is_seed
+                """, (submission_id,))
+            else:
+                cur.execute("""
+                    update laptop_submissions
+                    set helpful_count = helpful_count + 1
+                    where id = %s and status = 'approved' and not is_seed
+                    returning helpful_count
+                """, (submission_id,))
             row = cur.fetchone()
             if row is None:
                 raise HTTPException(status_code=404, detail='submission not found')
+    if not repeat:
+        remember_vote(ip, submission_id)
     return {'helpfulCount': row['helpful_count']}
