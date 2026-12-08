@@ -41,6 +41,9 @@ Defences, all pre-launch rather than post-abuse:
 - Per-IP rate limit on every POST, keyed off `X-Forwarded-For` (Railway proxies,
   so without this every request looks like it came from the edge and one visitor
   could exhaust everyone's quota)
+- Per-IP rate limit on the four `GET /api/...` reads (`/health` is left out for
+  Railway's health check). No global read cap: one client could use it up and
+  block reads for everyone
 - A global cap on writes and on helpful votes that reads no header, so a forged
   `X-Forwarded-For` cannot get past it
 - One counted helpful vote per visitor per review per day (held in memory as a
@@ -68,6 +71,7 @@ a change to the hot read path.
 | `SISWASPEC_ALLOWED_ORIGINS` | comma-separated; defaults to siswaspecs.com, www.siswaspecs.com and the old Netlify address |
 | `SISWASPEC_WRITE_LIMIT` | default `5/minute` |
 | `SISWASPEC_VOTE_LIMIT` | default `30/minute` |
+| `SISWASPEC_READ_LIMIT` | per visitor, each `GET /api/...` route, default `120/minute` |
 | `SISWASPEC_GLOBAL_WRITE_LIMIT` | all visitors together, default `60/minute` |
 | `SISWASPEC_GLOBAL_VOTE_LIMIT` | all visitors together, default `120/minute` |
 

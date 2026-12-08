@@ -18,6 +18,7 @@ import sys
 # dedicated app instance instead.
 os.environ.setdefault('SISWASPEC_WRITE_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_VOTE_LIMIT', '1000/minute')
+os.environ.setdefault('SISWASPEC_READ_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_ALLOWED_ORIGINS',
                       'https://siswaspecs.com,https://siswaspec.netlify.app,'
                       'http://localhost:8904')
@@ -401,6 +402,25 @@ try:
                    for i in range(6)]
     check('global vote cap holds despite a rotating spoofed XFF',
           gv_statuses.count(200) == 3 and 429 in gv_statuses, f'statuses={gv_statuses}')
+
+    # -------------------------------------------------------- read rate limit
+    # Reads had no limit, so one client could keep the small DB pool busy for
+    # every visitor (site audit, 2026-12-08). Per visitor only: a global read
+    # cap would let one client block reads for everyone.
+    os.environ['SISWASPEC_READ_LIMIT'] = '3/minute'
+    for mod in ('main',):
+        sys.modules.pop(mod, None)
+    import main as main_rd  # noqa: E402
+    rd_client = TestClient(main_rd.app)
+    for path in ('/api/submissions', '/api/qa', '/api/tips', '/api/course-requirements'):
+        rd = [rd_client.get(path, headers={'X-Forwarded-For': '192.0.2.10'}).status_code for _ in range(5)]
+        check(f'GET {path} is rate limited per visitor', rd[:3] == [200] * 3 and rd[3:] == [429, 429],
+              f'statuses={rd}')
+    other = rd_client.get('/api/tips', headers={'X-Forwarded-For': '192.0.2.11'}).status_code
+    check('another visitor can still read', other == 200, f'status={other}')
+    hl = [rd_client.get('/health', headers={'X-Forwarded-For': '192.0.2.10'}).status_code for _ in range(5)]
+    check('/health is not rate limited (Railway health check)', hl == [200] * 5, f'statuses={hl}')
+    os.environ['SISWASPEC_READ_LIMIT'] = '1000/minute'
 
 finally:
     cleanup(created)
