@@ -81,6 +81,12 @@ app.add_middleware(
 
 WRITE_LIMIT = os.environ.get('SISWASPEC_WRITE_LIMIT', '5/minute')
 VOTE_LIMIT = os.environ.get('SISWASPEC_VOTE_LIMIT', '30/minute')
+# Reads are per visitor only (site audit, 2026-12-08): enough that one client
+# can't keep the small DB pool busy for everyone. A page load makes two reads,
+# so 120 a minute leaves room for a campus of students behind one IP. There is
+# deliberately no global read cap: one client could use it up and block reads
+# for every visitor.
+READ_LIMIT = os.environ.get('SISWASPEC_READ_LIMIT', '120/minute')
 
 # Coarse ceiling across ALL clients combined, independent of per-IP limits.
 #
@@ -181,7 +187,8 @@ def health():
 # Sample rows (is_seed) stay in the database but are never served: the site
 # shows only what real people sent (site repo, docs/specs/real-data-only.md).
 @app.get('/api/submissions', response_model=list[SubmissionOut])
-def get_submissions():
+@limiter.limit(READ_LIMIT)
+def get_submissions(request: Request):
     with db.pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -193,7 +200,8 @@ def get_submissions():
 
 
 @app.get('/api/qa', response_model=list[QuestionOut])
-def get_qa():
+@limiter.limit(READ_LIMIT)
+def get_qa(request: Request):
     with db.pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -214,7 +222,8 @@ def get_qa():
 
 
 @app.get('/api/tips', response_model=list[TipOut])
-def get_tips():
+@limiter.limit(READ_LIMIT)
+def get_tips(request: Request):
     with db.pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute('select * from survival_tips order by id')
@@ -222,7 +231,8 @@ def get_tips():
 
 
 @app.get('/api/course-requirements', response_model=list[CourseRequirementOut])
-def get_course_requirements():
+@limiter.limit(READ_LIMIT)
+def get_course_requirements(request: Request):
     with db.pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute('select * from course_requirements order by category')
