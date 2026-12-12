@@ -19,6 +19,7 @@ import sys
 os.environ.setdefault('SISWASPEC_WRITE_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_VOTE_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_READ_LIMIT', '1000/minute')
+os.environ.setdefault('SISWASPEC_REPORT_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_ALLOWED_ORIGINS',
                       'https://siswaspecs.com,https://siswaspec.netlify.app,'
                       'http://localhost:8904')
@@ -48,6 +49,10 @@ def cleanup(ids):
         return
     with db.pool().connection() as conn:
         with conn.cursor() as cur:
+            try:
+                cur.execute('delete from post_reports')
+            except Exception:
+                conn.rollback()
             for aid in ids.get('answers', []):
                 cur.execute('delete from qa_answers where id = %s', (aid,))
             for qid in ids.get('questions', []):
@@ -78,6 +83,10 @@ VALID_SUB = {
     'laptopBrand': 'TestBrand', 'laptopModel': 'TestModel-1',
     'cpu': 'Test CPU', 'gpu': None, 'ramGb': 16, 'storageGb': 512,
     'priceRm': 3000, 'rating': 4, 'reviewText': 'Ujian sahaja.',
+}
+VALID_Q = {
+    'questionTitle': 'Soalan untuk dilapor?', 'questionBody': 'Badan ujian.',
+    'askedBy': 'Penguji', 'courseTag': 'CS',
 }
 
 try:
@@ -299,6 +308,87 @@ try:
         check('answer to a hidden seed question returns 404', r.status_code == 404,
               f'status={r.status_code}')
 
+    # ---------------------------------------------------------------- report
+    # "Laporkan" (audit 2026-12-12): one report per visitor per post; the
+    # third visitor's report hides the post (status pending) until the owner
+    # restores it. The visitor is stored as a salted hash, never the IP.
+    def fresh_submission():
+        rr = client.post('/api/submissions', json=VALID_SUB)
+        created['submissions'].append(rr.json()['id'])
+        return rr.json()['id']
+
+    def status_of(table, pid):
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f'select status from {table} where id = %s', (pid,))
+                return cur.fetchone()['status']
+
+    def report_rows(kind, pid):
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute('select reporter from post_reports where kind = %s and post_id = %s', (kind, pid))
+                return [r['reporter'] for r in cur.fetchall()]
+
+    rep = fresh_submission()
+    r1 = client.post(f'/api/submissions/{rep}/report', headers={'X-Forwarded-For': '192.0.2.101'})
+    check('a report is accepted', r1.status_code == 200 and r1.json() == {'reported': True, 'hidden': False},
+          f'status={r1.status_code} body={r1.text[:80]}')
+    r2 = client.post(f'/api/submissions/{rep}/report', headers={'X-Forwarded-For': '192.0.2.101'})
+    check('a repeat report from the same visitor is not counted again',
+          r2.status_code == 200 and len(report_rows('submission', rep)) == 1,
+          f'status={r2.status_code} rows={len(report_rows("submission", rep))}')
+    rows = report_rows('submission', rep)
+    check('the reporter is stored as a hash, never the IP',
+          rows and '192.0.2' not in rows[0] and len(rows[0]) == 32, f'reporter={rows[:1]}')
+    client.post(f'/api/submissions/{rep}/report', headers={'X-Forwarded-For': '192.0.2.102'})
+    check('two reports do not hide a review', status_of('laptop_submissions', rep) == 'approved')
+    r3 = client.post(f'/api/submissions/{rep}/report', headers={'X-Forwarded-For': '192.0.2.103'})
+    check('the third visitor hides the review',
+          r3.status_code == 200 and r3.json()['hidden'] is True and status_of('laptop_submissions', rep) == 'pending',
+          f'body={r3.text[:80]} status={status_of("laptop_submissions", rep)}')
+    listed = [x['id'] for x in client.get('/api/submissions').json()]
+    check('a hidden review is no longer served', rep not in listed)
+    r4 = client.post(f'/api/submissions/{rep}/report', headers={'X-Forwarded-For': '192.0.2.104'})
+    check('reporting a hidden review returns 404', r4.status_code == 404, f'status={r4.status_code}')
+    r = client.post('/api/submissions/nope-not-real/report')
+    check('reporting a missing review returns 404', r.status_code == 404, f'status={r.status_code}')
+    if seed_subs:
+        r = client.post(f'/api/submissions/{next(iter(seed_subs))}/report')
+        check('reporting a hidden seed review returns 404', r.status_code == 404, f'status={r.status_code}')
+
+    rq = client.post('/api/qa/questions', json=VALID_Q)
+    qid = rq.json()['id']
+    created['questions'].append(qid)
+    ra = client.post(f'/api/qa/{qid}/answers', json={'answerBody': 'Jawapan untuk dilapor.', 'answeredBy': 'Penguji'})
+    aid = ra.json()['id']
+    created['answers'].append(aid)
+    for i in range(3):
+        last_a = client.post(f'/api/qa/answers/{aid}/report', headers={'X-Forwarded-For': f'192.0.2.{110 + i}'})
+    check('three reports hide an answer',
+          last_a.status_code == 200 and last_a.json()['hidden'] is True and status_of('qa_answers', aid) == 'pending',
+          f'body={last_a.text[:80]}')
+    qa = {q['id']: q for q in client.get('/api/qa').json()}
+    check('the hidden answer is no longer served, its question still is',
+          qid in qa and all(a['id'] != aid for a in qa[qid].get('answers', [])), f'question listed={qid in qa}')
+    for i in range(3):
+        last_q = client.post(f'/api/qa/{qid}/report', headers={'X-Forwarded-For': f'192.0.2.{120 + i}'})
+    check('three reports hide a question',
+          last_q.status_code == 200 and last_q.json()['hidden'] is True and status_of('qa_questions', qid) == 'pending',
+          f'body={last_q.text[:80]}')
+    check('the hidden question is no longer served', qid not in {q['id'] for q in client.get('/api/qa').json()})
+
+    # Before the owner runs the migration, reporting answers 503, not a crash.
+    with db.pool().connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute('alter table post_reports rename to post_reports_hidden_for_test')
+    try:
+        r = client.post(f'/api/submissions/{fresh_submission()}/report')
+        check('without the reports table, a report returns 503', r.status_code == 503, f'status={r.status_code}')
+    finally:
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute('alter table post_reports_hidden_for_test rename to post_reports')
+
     # ------------------------------------------------------------------ CORS
     r = client.options('/api/submissions', headers={
         'Origin': 'https://siswaspec.netlify.app',
@@ -402,6 +492,28 @@ try:
                    for i in range(6)]
     check('global vote cap holds despite a rotating spoofed XFF',
           gv_statuses.count(200) == 3 and 429 in gv_statuses, f'statuses={gv_statuses}')
+
+    # ----------------------------------------- global report cap vs XFF spoof
+    os.environ['SISWASPEC_GLOBAL_REPORT_LIMIT'] = '3/minute'
+    for mod in ('main',):
+        sys.modules.pop(mod, None)
+    import main as main_gr  # noqa: E402
+    gr_client = TestClient(main_gr.app)
+    gr_statuses = [gr_client.post('/api/submissions/nope-not-real/report',
+                                  headers={'X-Forwarded-For': f'198.51.100.{i + 150}'}).status_code
+                   for i in range(6)]
+    check('global report cap holds despite a rotating spoofed XFF',
+          gr_statuses[:3] == [404] * 3 and 429 in gr_statuses[3:], f'statuses={gr_statuses}')
+    os.environ['SISWASPEC_GLOBAL_REPORT_LIMIT'] = '1000/minute'
+    os.environ['SISWASPEC_REPORT_LIMIT'] = '2/minute'
+    for mod in ('main',):
+        sys.modules.pop(mod, None)
+    import main as main_pr  # noqa: E402
+    pr_client = TestClient(main_pr.app)
+    pr_statuses = [pr_client.post('/api/submissions/nope-not-real/report',
+                                  headers={'X-Forwarded-For': '192.0.2.200'}).status_code for _ in range(4)]
+    check('reports are rate limited per visitor', pr_statuses == [404, 404, 429, 429], f'statuses={pr_statuses}')
+    os.environ['SISWASPEC_REPORT_LIMIT'] = '1000/minute'
 
     # -------------------------------------------------------- read rate limit
     # Reads had no limit, so one client could keep the small DB pool busy for

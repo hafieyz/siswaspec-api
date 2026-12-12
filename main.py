@@ -15,6 +15,7 @@ Security posture (Q2 = Option 1, public rate-limited writes):
 import hashlib
 import logging
 import os
+import secrets
 import threading
 import uuid
 from contextlib import asynccontextmanager
@@ -128,6 +129,25 @@ GLOBAL_VOTE_KEY = lambda request: 'global-vote'  # noqa: E731 - intentional cons
 # resets on restart and is cleared if it grows past VOTE_SEEN_MAX, so the worst
 # case is an occasional extra vote. Fine for one instance; several instances
 # would each keep their own set.
+# "Laporkan" (site audit, 2026-12-12). One report per visitor per post; the
+# REPORT_HIDE_AT-th different visitor hides the post (status pending) until the
+# owner restores it. Visitors are stored as a salted hash of the IP, never the
+# IP. Set SISWASPEC_IP_SALT on Railway so the hash survives restarts; without
+# it a random salt is used and a restart lets a visitor report again.
+REPORT_LIMIT = os.environ.get('SISWASPEC_REPORT_LIMIT', '10/minute')
+GLOBAL_REPORT_LIMIT = os.environ.get('SISWASPEC_GLOBAL_REPORT_LIMIT', '60/minute')
+GLOBAL_REPORT_KEY = lambda request: 'global-report'  # noqa: E731 - intentional constant key
+REPORT_HIDE_AT = 3
+IP_SALT = os.environ.get('SISWASPEC_IP_SALT') or secrets.token_hex(16)
+if not os.environ.get('SISWASPEC_IP_SALT'):
+    log.warning('SISWASPEC_IP_SALT not set: report hashes use a random salt until restart')
+REPORT_TABLES = {'submission': 'laptop_submissions', 'question': 'qa_questions', 'answer': 'qa_answers'}
+
+
+def reporter_hash(ip: str) -> str:
+    return hashlib.sha256(f'{IP_SALT}:{ip}'.encode()).hexdigest()[:32]
+
+
 MYT = timezone(timedelta(hours=8))
 VOTE_SEEN_MAX = 50_000
 _votes_seen: dict[str, str] = {}
@@ -346,3 +366,55 @@ def mark_helpful(request: Request, submission_id: str):
     if not repeat:
         remember_vote(ip, submission_id)
     return {'helpfulCount': row['helpful_count']}
+
+
+def report_post(request: Request, kind: str, post_id: str) -> dict:
+    """Record one visitor's report; hide the post at REPORT_HIDE_AT visitors."""
+    table = REPORT_TABLES[kind]  # fixed names from the dict above, never from the request
+    try:
+        with db.pool().connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"""
+                    select 1 from {table}
+                    where id = %s and status = 'approved' and not is_seed
+                """, (post_id,))
+                if cur.fetchone() is None:
+                    raise HTTPException(status_code=404, detail='post not found')
+                cur.execute("""
+                    insert into post_reports (kind, post_id, reporter) values (%s, %s, %s)
+                    on conflict do nothing
+                """, (kind, post_id, reporter_hash(client_ip(request))))
+                cur.execute('select count(*) as n from post_reports where kind = %s and post_id = %s',
+                            (kind, post_id))
+                hidden = cur.fetchone()['n'] >= REPORT_HIDE_AT
+                if hidden:
+                    cur.execute(f"""
+                        update {table} set status = 'pending'
+                        where id = %s and status = 'approved'
+                    """, (post_id,))
+                    log.info('report: %s %s hidden after %s reports', kind, post_id, REPORT_HIDE_AT)
+    except psycopg.errors.UndefinedTable:
+        log.error('report: post_reports table missing; run migrations/2026-12-12_post_reports.sql')
+        raise HTTPException(status_code=503, detail='reports not available yet')
+    return {'reported': True, 'hidden': hidden}
+
+
+@app.post('/api/submissions/{submission_id}/report')
+@limiter.limit(REPORT_LIMIT)
+@limiter.limit(GLOBAL_REPORT_LIMIT, key_func=GLOBAL_REPORT_KEY)
+def report_submission(request: Request, submission_id: str):
+    return report_post(request, 'submission', submission_id)
+
+
+@app.post('/api/qa/answers/{answer_id}/report')
+@limiter.limit(REPORT_LIMIT)
+@limiter.limit(GLOBAL_REPORT_LIMIT, key_func=GLOBAL_REPORT_KEY)
+def report_answer(request: Request, answer_id: str):
+    return report_post(request, 'answer', answer_id)
+
+
+@app.post('/api/qa/{question_id}/report')
+@limiter.limit(REPORT_LIMIT)
+@limiter.limit(GLOBAL_REPORT_LIMIT, key_func=GLOBAL_REPORT_KEY)
+def report_question(request: Request, question_id: str):
+    return report_post(request, 'question', question_id)

@@ -28,6 +28,9 @@ check working unchanged.
 | POST | `/api/qa/questions` | none, rate-limited |
 | POST | `/api/qa/{id}/answers` | none, rate-limited |
 | POST | `/api/submissions/{id}/helpful` | none, rate-limited |
+| POST | `/api/submissions/{id}/report` | none, rate-limited ("Laporkan") |
+| POST | `/api/qa/{id}/report` | none, rate-limited |
+| POST | `/api/qa/answers/{id}/report` | none, rate-limited |
 
 ## Security posture
 
@@ -74,6 +77,9 @@ a change to the hot read path.
 | `SISWASPEC_READ_LIMIT` | per visitor, each `GET /api/...` route, default `120/minute` |
 | `SISWASPEC_GLOBAL_WRITE_LIMIT` | all visitors together, default `60/minute` |
 | `SISWASPEC_GLOBAL_VOTE_LIMIT` | all visitors together, default `120/minute` |
+| `SISWASPEC_REPORT_LIMIT` | per visitor, default `10/minute` |
+| `SISWASPEC_GLOBAL_REPORT_LIMIT` | all visitors together, default `60/minute` |
+| `SISWASPEC_IP_SALT` | long random string for hashing reporters. **Secret.** Without it a random salt is used until the next restart |
 
 `docs_url`, `redoc_url` and `openapi_url` are disabled — no schema surface for
 a prober to enumerate.
@@ -99,6 +105,37 @@ Each file is idempotent and runs in a single transaction.
 | File | What it does |
 |---|---|
 | `2026-12-03_course_requirements_v2.sql` | Adds `typical_software`, `supported_os`, `source_urls` to `course_requirements` and 4 new categories (draft: `docs/course-requirements-v2.md`) |
+| `2026-12-12_post_reports.sql` | Adds `post_reports` for "Laporkan". Run it **before** merging the report endpoints; until then they answer 503 |
+
+## Reported posts
+
+A review, question or answer hides itself (status `pending`) when 3
+different visitors report it. Each visitor counts once per post and is stored
+as a salted hash, never the IP.
+
+See what has been reported, most reported first:
+
+```sql
+select r.kind, r.post_id, count(*) as reports, max(r.created_at) as last_report,
+       coalesce(s.status, q.status, a.status) as status,
+       left(coalesce(s.review_text, q.question_title, a.body), 80) as text
+from post_reports r
+left join laptop_submissions s on r.kind = 'submission' and s.id = r.post_id
+left join qa_questions q on r.kind = 'question' and q.id = r.post_id
+left join qa_answers a on r.kind = 'answer' and a.id = r.post_id
+group by r.kind, r.post_id, s.status, q.status, a.status, s.review_text, q.question_title, a.body
+order by reports desc, last_report desc;
+```
+
+Bring a post back (and clear its reports so it can't be re-hidden by the
+same three):
+
+```sql
+update laptop_submissions set status = 'approved' where id = '<id>';  -- or qa_questions / qa_answers
+delete from post_reports where post_id = '<id>';
+```
+
+Remove it for good: `update ... set status = 'rejected' where id = '<id>';`
 
 ## Tests
 
