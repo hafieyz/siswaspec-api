@@ -170,6 +170,13 @@ run the script again and replace **all four** variables in Railway. The old
 password, Authenticator entry and recovery codes stop working; delete the
 old entry from Google Authenticator.
 
+**Locked out repeatedly**: the lockout is global on purpose (5 wrong tries
+locks sign-in for 15 minutes), so anyone who finds `/admin` can keep you out
+by guessing every 15 minutes. If that happens, run
+`update admin_state set failures = 0, locked_until = null where id = 1;` in
+the Railway database, then look at the failed `login` rows in `admin_log` to
+see what is going on.
+
 **Sign everyone out**: change only `ADMIN_SESSION_KEY` (run the script and
 copy just that line, or any new long random string). Every existing admin
 session ends; the password and codes stay the same.

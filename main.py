@@ -76,6 +76,16 @@ app.add_middleware(
 )
 app.include_router(admin.router)
 
+
+@app.middleware('http')
+async def admin_no_store(request, call_next):
+    # Every /admin-api response (errors and 204s included) is private: a CDN or
+    # proxy in front must never cache a signed-in answer. Public /api is untouched.
+    response = await call_next(request)
+    if request.url.path.startswith('/admin-api'):
+        response.headers['Cache-Control'] = 'no-store'
+    return response
+
 WRITE_LIMIT = os.environ.get('SISWASPEC_WRITE_LIMIT', '5/minute')
 VOTE_LIMIT = os.environ.get('SISWASPEC_VOTE_LIMIT', '30/minute')
 # Reads are per visitor only (site audit, 2026-12-08): enough that one client

@@ -546,3 +546,23 @@ def test_log_route_lists_actions(client, env, posts):
         ('login', True, None, None)]
     assert set(rows[0]) == {'at', 'action', 'ok', 'kind', 'postId', 'detail'}
     assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', rows[0]['at'])
+
+
+def test_admin_responses_are_no_store(client, env, monkeypatch):
+    def no_store(r):
+        return r.headers.get('cache-control') == 'no-store'
+
+    assert no_store(client.get('/admin-api/session'))  # 401
+    r = login(client, code=code_at(env))
+    assert r.status_code == 204 and no_store(r)
+    r = client.get('/admin-api/posts', params={'list': 'latest'})
+    assert r.status_code == 200 and no_store(r)
+    r = client.get('/admin-api/posts', params={'list': 'nope'})
+    assert r.status_code == 422 and no_store(r)
+    r = client.post('/admin-api/posts/submission/x/hide')  # no CSRF header
+    assert r.status_code == 403 and no_store(r)
+    assert no_store(client.get('/admin-api/no-such-route'))  # 404
+    assert 'no-store' not in client.get('/api/submissions').headers.get('cache-control', '')
+    monkeypatch.delenv('ADMIN_TOTP_SECRET')
+    r = client.get('/admin-api/session')
+    assert r.status_code == 503 and no_store(r)
