@@ -40,7 +40,7 @@ the owner could contribute, which defeats a community site.
 
 Defences, all pre-launch rather than post-abuse:
 
-- CORS locked to the Netlify origin exactly, never `*`
+- CORS locked to the site's own origins exactly (siswaspecs.com, www.siswaspecs.com and the old Netlify address), never `*`
 - Per-IP rate limit on every POST, keyed off `X-Forwarded-For` (Railway proxies,
   so without this every request looks like it came from the edge and one visitor
   could exhaust everyone's quota)
@@ -105,7 +105,9 @@ Each file is idempotent and runs in a single transaction.
 | File | What it does |
 |---|---|
 | `2026-12-03_course_requirements_v2.sql` | Adds `typical_software`, `supported_os`, `source_urls` to `course_requirements` and 4 new categories (draft: `docs/course-requirements-v2.md`) |
-| `2026-12-12_post_reports.sql` | Adds `post_reports` for "Laporkan". Run it **before** merging the report endpoints; until then they answer 503 |
+| `2026-12-04_hide_test_entries.sql` | Hides the two test entries made while building the site (a review, a question and its answer) by status; nothing is deleted |
+| `2026-12-04_submission_categories_8.sql` | Reviews in all 8 course categories: replaces any CHECK on `course_category` with one that matches `CourseCategory` in `models.py` |
+| `2026-12-12_post_reports.sql` | Adds `post_reports` for "Laporkan". The report endpoints answer 503 until it has been run |
 
 ## Reported posts
 
