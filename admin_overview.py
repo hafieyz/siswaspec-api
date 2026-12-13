@@ -137,15 +137,14 @@ def _clicks(conn, now: datetime, first: date, today: date) -> dict:
     for r in rows:
         if r['name'] == 'event':
             event = r['key'].split('@')[0]  # drop the @phone / @desktop suffix
-            if not event.endswith('_click'):
+            m = CLICK_EVENT.fullmatch(event)  # only the 7 shop-tap events
+            if not m:
                 continue
             out['last7'] += r['count']
             if r['day'] == today:
                 out['today'] += r['count']
-            m = CLICK_EVENT.fullmatch(event)
-            if m:
-                out['byShop'][m.group(2)] += r['count']
-                out['byPlace'][PLACES[m.group(1)]] += r['count']
+            out['byShop'][m.group(2)] += r['count']
+            out['byPlace'][PLACES[m.group(1)]] += r['count']
         else:
             parts = r['key'].split(':', 2)  # <place>:<shop>:<laptop>
             if len(parts) == 3:

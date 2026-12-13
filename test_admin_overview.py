@@ -140,6 +140,7 @@ def seed_everything():
         (14, 'event', 'card_lazada_click', 2), (14, 'event', 'hero_prompt', 50),
         (13, 'event', 'listing_shopee_click@phone', 4), (13, 'event', 'pick_shopee_click', 5),
         (13, 'event', 'quickmatch_lazada_click@desktop', 6),
+        (14, 'event', 'followup_chip_click', 7), (13, 'event', 'hero_review_click@phone', 8),
         (1, 'event', 'card_shopee_click', 100),
         (14, 'shop_click', 'tanya:shopee:lap1', 3), (13, 'shop_click', 'browse:shopee:lap1', 2),
         (13, 'shop_click', 'tanya:lazada:lap1', 1), (13, 'shop_click', 'picks:shopee:lap2', 4),
@@ -171,6 +172,8 @@ def test_overview_shape_and_numbers(client, fixed_clock):
     c = data['clicks']
     assert c['today'] == 6 and c['last7'] == 21
     assert c['byShop'] == {'shopee': 13, 'lazada': 8}
+    assert c['last7'] == c['byShop']['shopee'] + c['byShop']['lazada']
+    assert c['today'] == 6  # card taps of 2026-12-14 only; non-shop *_click rows excluded
     assert c['byPlace'] == {'tanya': 6, 'browse': 4, 'picks': 5, 'quickmatch': 6}
     assert c['topLaptops'] == [
         {'id': 'lap1', 'shop': 'shopee', 'count': 5}, {'id': 'lap2', 'shop': 'shopee', 'count': 4},
