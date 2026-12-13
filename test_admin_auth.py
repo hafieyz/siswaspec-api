@@ -68,6 +68,7 @@ def test_session():
     assert a.session_expiry("k1", "99999999999." + v.split(".")[1], 1001) is None
     assert a.session_expiry("k1", "x", 1001) is None
     assert a.session_expiry("k1", "abc.def", 1001) is None
+    assert a.session_expiry("k1", v.split(".")[0] + ".é", 1001) is None
 
 
 def test_recovery_hash():

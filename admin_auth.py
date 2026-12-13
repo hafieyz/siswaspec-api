@@ -87,7 +87,7 @@ def session_expiry(key: str, value: str, now: float) -> int | None:
         return None
     if str(expiry) != expiry_s:
         return None
-    if not hmac.compare_digest(_sign(key, expiry), sig):
+    if not hmac.compare_digest(_sign(key, expiry).encode("ascii"), sig.encode("utf-8")):
         return None
     if now > expiry:
         return None
