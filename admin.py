@@ -1,4 +1,4 @@
-"""Admin routes under /admin-api: login, logout, session, and the guards.
+"""Admin routes under /admin-api: login, logout, session, moderation, log.
 
 Security posture:
   * Every route answers 503 until all four ADMIN_* variables are set. The env
@@ -10,6 +10,8 @@ Security posture:
     401 body; 5 failures lock login for everyone for 15 minutes.
   * The session is an HMAC-signed expiry in a __Host- cookie (HttpOnly, Secure,
     SameSite=Strict). Writes also need `X-Admin: 1` and an allowed Origin.
+  * Moderation SQL is parameterised; table names come only from TABLES.
+    Seed rows are never listed or changed.
 """
 import hashlib
 import hmac
@@ -19,14 +21,15 @@ import secrets
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Callable, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from limits import parse as parse_limit
 from pydantic import BaseModel, Field
 
 import admin_store
+import db
 from admin_auth import make_session, matching_step, recovery_hash, session_expiry, verify_password
 from request_ip import client_ip
 
@@ -44,6 +47,11 @@ COOKIE = '__Host-ss_admin'
 SESSION_TTL = 8 * 3600
 WRONG = 'Wrong password or code'
 RECOVERY_FORMAT = re.compile(r'[A-Za-z0-9]{4}-[A-Za-z0-9]{4}')
+
+# Copy of main.REPORT_TABLES (admin.py cannot import main). The only source of
+# table names in this module's SQL.
+TABLES = {'submission': 'laptop_submissions', 'question': 'qa_questions', 'answer': 'qa_answers'}
+POST_ID_MAX = 64  # post_reports.post_id limit
 
 # Same salt rule as main.reporter_hash; without SISWASPEC_IP_SALT the log's
 # ip_hash only matches within one process.
@@ -179,3 +187,92 @@ def logout(request: Request):
 @router.get('/session')
 def session(expiry: int = Depends(require_admin)):
     return {'expiresAt': iso(expiry)}
+
+
+# ------------------------------------------------------------- moderation -----
+# Every post of the three kinds, one row shape. Only fixed SQL; no input.
+_POSTS = """
+    select 'submission' as kind, s.id, s.name as author,
+           s.laptop_brand || ' ' || s.laptop_model as title, s.review_text as text,
+           null::text as question_title, s.status, s.created_at,
+           (select count(*) from post_reports r
+            where r.kind = 'submission' and r.post_id = s.id)::int as reports
+    from laptop_submissions s where not s.is_seed
+    union all
+    select 'question', q.id, q.asked_by, q.question_title, q.question_body,
+           null::text, q.status, q.created_at,
+           (select count(*) from post_reports r
+            where r.kind = 'question' and r.post_id = q.id)::int
+    from qa_questions q where not q.is_seed
+    union all
+    select 'answer', a.id, a.answered_by, null::text, a.body,
+           q.question_title, a.status, a.created_at,
+           (select count(*) from post_reports r
+            where r.kind = 'answer' and r.post_id = a.id)::int
+    from qa_answers a join qa_questions q on q.id = a.question_id
+    where not a.is_seed
+"""
+
+# Filter, order and limit per list; keys are the only accepted ?list= values.
+_LISTS = {
+    'reported': "where status = 'approved' and reports >= 1 "
+                'order by reports desc, created_at desc, id',
+    'hidden': "where status in ('pending', 'rejected') order by created_at desc, id limit 200",
+    'latest': 'order by created_at desc, id limit 50',
+}
+
+
+def iso_dt(d: datetime) -> str:
+    return d.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def post_out(r: dict) -> dict:
+    return {'kind': r['kind'], 'id': r['id'], 'author': r['author'], 'title': r['title'],
+            'text': r['text'], 'questionTitle': r['question_title'], 'status': r['status'],
+            'reports': r['reports'], 'createdAt': iso_dt(r['created_at'])}
+
+
+@router.get('/posts', dependencies=[Depends(require_admin)])
+def posts(list_name: Literal['reported', 'hidden', 'latest'] = Query(alias='list')):
+    with db.pool().connection() as conn:
+        rows = conn.execute(f'select * from ({_POSTS}) p {_LISTS[list_name]}').fetchall()
+    return [post_out(r) for r in rows]
+
+
+def set_status(request: Request, action: str, kind: str, post_id: str) -> dict:
+    """Hide (rejected) or unhide (approved, reports cleared) one non-seed post, or 404."""
+    status = 'rejected' if action == 'hide' else 'approved'
+    table = TABLES.get(kind)
+    found = False
+    if table is not None and 1 <= len(post_id) <= POST_ID_MAX:
+        with db.pool().connection() as conn:  # one transaction, committed on exit
+            found = conn.execute(
+                f'update {table} set status = %s where id = %s and not is_seed returning id',
+                (status, post_id),
+            ).fetchone() is not None
+            if found and action == 'unhide':
+                conn.execute('delete from post_reports where kind = %s and post_id = %s',
+                             (kind, post_id))
+    admin_store.log(action, found, kind if table else None, post_id[:POST_ID_MAX],
+                    detail='' if found else ('not found' if table else 'unknown kind'),
+                    ip_hash=ip_hash(request))
+    if not found:
+        raise HTTPException(status_code=404, detail='Post not found')
+    return {'status': status}
+
+
+@router.post('/posts/{kind}/{post_id}/hide',
+             dependencies=[Depends(require_admin), Depends(require_write)])
+def hide(request: Request, kind: str, post_id: str):
+    return set_status(request, 'hide', kind, post_id)
+
+
+@router.post('/posts/{kind}/{post_id}/unhide',
+             dependencies=[Depends(require_admin), Depends(require_write)])
+def unhide(request: Request, kind: str, post_id: str):
+    return set_status(request, 'unhide', kind, post_id)
+
+
+@router.get('/log', dependencies=[Depends(require_admin)])
+def log_route():
+    return [{**row, 'at': iso_dt(row['at'])} for row in admin_store.recent_log(100)]

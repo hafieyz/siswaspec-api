@@ -2,6 +2,7 @@
 against production."""
 import base64
 import os
+import re
 import secrets
 import threading
 
@@ -318,3 +319,220 @@ def test_concurrent_wrong_logins_lock_after_five(client, env, monkeypatch):
     assert login(client, code=code_at(env)).status_code == 429
     env['clock']['t'] += 901
     assert login(client, code=code_at(env)).status_code == 204
+
+
+# ------------------------------------------------------- moderation -----
+REPORTER = 'r' * 16  # post_reports.reporter needs 16-64 chars
+
+
+@pytest.fixture
+def posts():
+    """Insert this test's own rows (ids prefixed adm-test-); remove them after."""
+    made = {'submission': [], 'question': [], 'answer': []}
+    seq = iter(range(1000))
+
+    def submission(status='approved', created_at=None):
+        sid = f'adm-test-s{next(seq)}-{secrets.token_hex(4)}'
+        with db.pool().connection() as conn:
+            conn.execute(
+                'insert into laptop_submissions (id, name, university, course, '
+                'course_category, laptop_brand, laptop_model, ram_gb, storage_gb, '
+                'price_rm, rating, review_text, status, created_at) values '
+                "(%s, 'Aina', 'UM', 'CS', 'CS', 'Acer', 'Swift 3', 16, 512, 3000, 4, "
+                "'Bagus.', %s, coalesce(%s, now()))",
+                (sid, status, created_at))
+        made['submission'].append(sid)
+        return sid
+
+    def question(status='approved'):
+        qid = f'adm-test-q{next(seq)}-{secrets.token_hex(4)}'
+        with db.pool().connection() as conn:
+            conn.execute(
+                'insert into qa_questions (id, question_title, question_body, asked_by, status) '
+                "values (%s, 'Laptop untuk CS?', 'Bajet RM3000.', 'Ali', %s)", (qid, status))
+        made['question'].append(qid)
+        return qid
+
+    def answer(question_id, status='approved'):
+        aid = f'adm-test-a{next(seq)}-{secrets.token_hex(4)}'
+        with db.pool().connection() as conn:
+            conn.execute(
+                'insert into qa_answers (id, question_id, body, answered_by, status) '
+                "values (%s, %s, 'Ambil Swift 3.', 'Siti', %s)", (aid, question_id, status))
+        made['answer'].append(aid)
+        return aid
+
+    def report(kind, post_id, n):
+        with db.pool().connection() as conn:
+            for i in range(n):
+                conn.execute('insert into post_reports (kind, post_id, reporter) '
+                             'values (%s, %s, %s)', (kind, post_id, f'{REPORTER}{i}'))
+
+    yield type('Posts', (), {'submission': staticmethod(submission),
+                             'question': staticmethod(question),
+                             'answer': staticmethod(answer),
+                             'report': staticmethod(report)})
+    with db.pool().connection() as conn:
+        for kind, ids in made.items():
+            for pid in ids:
+                conn.execute('delete from post_reports where kind = %s and post_id = %s',
+                             (kind, pid))
+        for table, kind in (('qa_answers', 'answer'), ('qa_questions', 'question'),
+                            ('laptop_submissions', 'submission')):
+            for pid in made[kind]:
+                conn.execute(f'delete from {table} where id = %s', (pid,))
+
+
+def signed_in(client, env):
+    assert login(client, code=code_at(env)).status_code == 204
+    return client
+
+
+def listed(client, name):
+    r = client.get('/admin-api/posts', params={'list': name})
+    assert r.status_code == 200
+    return r.json()
+
+
+def status_of(table, pid):
+    with db.pool().connection() as conn:
+        return conn.execute(f'select status from {table} where id = %s',
+                            (pid,)).fetchone()['status']
+
+
+def test_lists_need_login(client, env, posts):
+    sid = posts.submission()
+    assert client.get('/admin-api/posts', params={'list': 'latest'}).status_code == 401
+    assert client.get('/admin-api/log').status_code == 401
+    assert client.post(f'/admin-api/posts/submission/{sid}/hide', headers=H).status_code == 401
+    assert status_of('laptop_submissions', sid) == 'approved'
+
+
+def test_reported_list_order(client, env, posts):
+    one = posts.submission(created_at='2026-12-01T00:00:00Z')
+    two = posts.submission(created_at='2026-11-01T00:00:00Z')  # older, but more reports
+    unreported = posts.submission()
+    posts.report('submission', one, 1)
+    posts.report('submission', two, 2)
+    signed_in(client, env)
+    mine = [p for p in listed(client, 'reported') if p['id'] in (one, two, unreported)]
+    assert [(p['id'], p['reports']) for p in mine] == [(two, 2), (one, 1)]
+    assert mine[1] == {
+        'kind': 'submission', 'id': one, 'author': 'Aina', 'title': 'Acer Swift 3',
+        'text': 'Bagus.', 'questionTitle': None, 'status': 'approved', 'reports': 1,
+        'createdAt': '2026-12-01T00:00:00Z'}
+
+
+def test_list_shapes_for_question_and_answer(client, env, posts):
+    qid = posts.question()
+    aid = posts.answer(qid)
+    signed_in(client, env)
+    by_id = {p['id']: p for p in listed(client, 'latest')}
+    q, a = by_id[qid], by_id[aid]
+    assert (q['kind'], q['author'], q['title'], q['text'], q['questionTitle']) == (
+        'question', 'Ali', 'Laptop untuk CS?', 'Bajet RM3000.', None)
+    assert (a['kind'], a['author'], a['title'], a['text'], a['questionTitle']) == (
+        'answer', 'Siti', None, 'Ambil Swift 3.', 'Laptop untuk CS?')
+    assert q['reports'] == 0 and q['createdAt'].endswith('Z')
+
+
+def test_hide_removes_from_public_and_unhide_restores(client, env, posts):
+    sid = posts.submission()
+    posts.report('submission', sid, 2)
+    signed_in(client, env)
+    public = lambda: {s['id'] for s in client.get('/api/submissions').json()}  # noqa: E731
+    assert sid in public()
+
+    r = client.post(f'/admin-api/posts/submission/{sid}/hide', headers=H)
+    assert r.status_code == 200 and r.json() == {'status': 'rejected'}
+    assert sid not in public()
+    hidden = [p for p in listed(client, 'hidden') if p['id'] == sid]
+    assert len(hidden) == 1 and hidden[0]['status'] == 'rejected'
+    assert sid not in {p['id'] for p in listed(client, 'reported')}
+
+    r = client.post(f'/admin-api/posts/submission/{sid}/unhide', headers=H)
+    assert r.status_code == 200 and r.json() == {'status': 'approved'}
+    assert sid in public()
+    assert sid not in {p['id'] for p in listed(client, 'hidden')}
+    with db.pool().connection() as conn:
+        n = conn.execute("select count(*) as n from post_reports where kind = 'submission' "
+                         'and post_id = %s', (sid,)).fetchone()['n']
+    assert n == 0
+
+
+def test_pending_post_is_in_hidden_list(client, env, posts):
+    sid = posts.submission(status='pending')
+    signed_in(client, env)
+    assert sid in {p['id'] for p in listed(client, 'hidden')}
+
+
+def test_hidden_question_keeps_answers(client, env, posts):
+    # Review Focus 3: no cascade to the question's answers.
+    qid = posts.question()
+    aid = posts.answer(qid)
+    signed_in(client, env)
+    assert client.post(f'/admin-api/posts/question/{qid}/hide', headers=H).status_code == 200
+    assert status_of('qa_questions', qid) == 'rejected'
+    assert status_of('qa_answers', aid) == 'approved'
+    assert qid in {p['id'] for p in listed(client, 'hidden')}
+
+
+def test_unknown_post_404(client, env, posts):
+    sid = posts.submission()
+    signed_in(client, env)
+    for path in ('/admin-api/posts/review/' + sid + '/hide',
+                 '/admin-api/posts/submission/adm-test-missing/hide',
+                 '/admin-api/posts/question/' + sid + '/unhide',  # right id, wrong kind
+                 '/admin-api/posts/submission/' + 'x' * 65 + '/hide'):
+        assert client.post(path, headers=H).status_code == 404, path
+    assert status_of('laptop_submissions', sid) == 'approved'
+    rows = admin_store.recent_log()
+    assert [(r['action'], r['ok']) for r in rows[:4]] == [
+        ('hide', False), ('unhide', False), ('hide', False), ('hide', False)]
+
+
+def test_bad_list_422(client, env):
+    signed_in(client, env)
+    assert client.get('/admin-api/posts', params={'list': 'all'}).status_code == 422
+    assert client.get('/admin-api/posts').status_code == 422
+
+
+def test_seed_rows_never_listed_or_changed(client, env):
+    seeds = {'submission': ('laptop_submissions', 'seed-s1'),
+             'question': ('qa_questions', 'seed-q1'),
+             'answer': ('qa_answers', 'seed-a1')}
+    signed_in(client, env)
+    for name in ('reported', 'hidden', 'latest'):
+        ids = {p['id'] for p in listed(client, name)}
+        assert not ids & {'seed-s1', 'seed-q1', 'seed-a1'}
+    for kind, (table, pid) in seeds.items():
+        before = status_of(table, pid)
+        for action in ('hide', 'unhide'):
+            r = client.post(f'/admin-api/posts/{kind}/{pid}/{action}', headers=H)
+            assert r.status_code == 404
+        assert status_of(table, pid) == before
+
+
+def test_hide_without_header_403(client, env, posts):
+    sid = posts.submission()
+    signed_in(client, env)
+    for headers in ({'Origin': H['Origin']}, {'X-Admin': '1'},
+                    {'X-Admin': '1', 'Origin': 'https://evil.example'}):
+        r = client.post(f'/admin-api/posts/submission/{sid}/hide', headers=headers)
+        assert r.status_code == 403
+    assert status_of('laptop_submissions', sid) == 'approved'
+
+
+def test_log_route_lists_actions(client, env, posts):
+    sid = posts.submission()
+    signed_in(client, env)
+    assert client.post(f'/admin-api/posts/submission/{sid}/hide', headers=H).status_code == 200
+    assert client.post(f'/admin-api/posts/submission/{sid}/unhide', headers=H).status_code == 200
+    r = client.get('/admin-api/log')
+    assert r.status_code == 200
+    rows = r.json()
+    assert [(x['action'], x['ok'], x['kind'], x['postId']) for x in rows[:3]] == [
+        ('unhide', True, 'submission', sid), ('hide', True, 'submission', sid),
+        ('login', True, None, None)]
+    assert set(rows[0]) == {'at', 'action', 'ok', 'kind', 'postId', 'detail'}
+    assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', rows[0]['at'])
