@@ -27,11 +27,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.util import get_remote_address
 
+import admin
 import db
 from models import (AnswerIn, CourseRequirementOut, QuestionIn, QuestionOut,
                     SubmissionIn, SubmissionOut, TipOut)
+from request_ip import client_ip
 
 log = logging.getLogger('siswaspec')
 logging.basicConfig(level=logging.INFO)
@@ -45,16 +46,10 @@ ALLOWED_ORIGINS = [
     ).split(',') if o.strip()
 ]
 
-# Trust Railway's proxy headers so the rate limiter keys on the real client IP.
-# Without this every request looks like it comes from the edge and one visitor
-# could exhaust the limit for everyone.
-def client_ip(request: Request) -> str:
-    fwd = request.headers.get('x-forwarded-for')
-    if fwd:
-        return fwd.split(',')[0].strip()
-    return get_remote_address(request)
-
-
+# client_ip (request_ip.py) trusts Railway's proxy headers so the limiter keys
+# on the real client IP. The limiter itself stays here: test_api.py re-imports
+# main with new limits, and slowapi adds each import's limits to the same
+# Limiter, so a shared one would stack them.
 limiter = Limiter(key_func=client_ip, default_limits=[])
 
 
@@ -79,6 +74,7 @@ app.add_middleware(
     allow_headers=['Content-Type'],
     max_age=600,
 )
+app.include_router(admin.router)
 
 WRITE_LIMIT = os.environ.get('SISWASPEC_WRITE_LIMIT', '5/minute')
 VOTE_LIMIT = os.environ.get('SISWASPEC_VOTE_LIMIT', '30/minute')
