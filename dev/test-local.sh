@@ -30,3 +30,4 @@ for m in migrations/*.sql; do
 done
 
 SISWASPEC_DSN="$DSN" python test_api.py
+SISWASPEC_DSN="$DSN" python -m pytest -q test_admin_auth.py test_admin.py
