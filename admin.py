@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse
 from limits import parse as parse_limit
 from pydantic import BaseModel, Field
 
+import admin_overview
 import admin_store
 import db
 from admin_auth import make_session, matching_step, recovery_hash, session_expiry, verify_password
@@ -273,6 +274,13 @@ def hide(request: Request, kind: str, post_id: str):
              dependencies=[Depends(require_admin), Depends(require_write)])
 def unhide(request: Request, kind: str, post_id: str):
     return set_status(request, 'unhide', kind, post_id)
+
+
+@router.get('/overview', dependencies=[Depends(require_admin)])
+def overview():
+    generated_at = datetime.fromtimestamp(now(), timezone.utc)
+    with db.pool().connection() as conn:
+        return admin_overview.overview(conn, generated_at)
 
 
 @router.get('/log', dependencies=[Depends(require_admin)])

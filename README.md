@@ -184,6 +184,13 @@ session ends; the password and codes stay the same.
 The admin tests need `pip install pytest` and run as part of
 `dev/test-local.sh`.
 
+### Overview
+
+`GET /admin-api/overview` (admin only) reads the advisor's tables over the
+owner connection: DeepSeek balance, chats, shop taps. Until the advisor's
+`2026-12-13_admin_overview.sql` has run, its `advisor` and `clicks` panels are
+`null`; `moderation` still answers.
+
 ## Tests
 
 Run the tests against a throwaway local Postgres, never the real database:
@@ -196,6 +203,10 @@ It needs the Postgres binaries (14 or later) and `requirements.txt`. It builds
 a fresh database from `dev/schema.sql` (rebuilt from the code, since the
 original production schema is not in this repo) plus every migration, runs
 `test_api.py`, and deletes it all afterwards.
+
+The advisor's tables live in the advisor repo's migrations, so
+`dev/advisor-tables.sql` mirrors them for the tests (the Overview reads them).
+It is loaded only by `dev/test-local.sh`.
 
 `test_api.py` cleans up after itself. It proves the negative cases too — rate limit actually blocking, honeypot actually
 dropping, CORS actually rejecting a foreign origin, `is_seed` not forgeable.
