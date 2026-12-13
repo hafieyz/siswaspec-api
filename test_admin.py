@@ -204,6 +204,16 @@ def test_recovery_code_once(client, env):
     assert login(client, code=env['recovery'][1]).status_code == 204
 
 
+def test_recovery_code_any_case_once(client, env, monkeypatch):
+    # The setup script prints lowercase codes; phone keyboards may capitalise them.
+    code = 'abcd-wx23'
+    monkeypatch.setenv('ADMIN_RECOVERY_HASHES', recovery_hash(code))
+    assert login(client, code='ABCD-WX23').status_code == 204
+    r = login(client, code=code)
+    assert r.status_code == 401
+    assert r.json() == {'detail': 'Wrong password or code'}
+
+
 def test_wrong_password_does_not_burn_recovery(client, env):
     code = env['recovery'][0]
     assert login(client, password='not-the-password', code=code).status_code == 401

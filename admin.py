@@ -121,8 +121,10 @@ def _code_matches(code: str, t: float) -> tuple[str, object] | None:
     step = matching_step(os.environ['ADMIN_TOTP_SECRET'], code, t)
     if step is not None:
         return ('step', step)
-    if RECOVERY_FORMAT.fullmatch(code):
-        h = recovery_hash(code)
+    # Codes are lowercase by construction; phone keyboards may capitalise them.
+    recovery = code.strip().lower()
+    if RECOVERY_FORMAT.fullmatch(recovery):
+        h = recovery_hash(recovery)
         known = [x.strip().lower() for x in os.environ['ADMIN_RECOVERY_HASHES'].split(',')]
         if any(hmac.compare_digest(h, k) for k in known if k):
             return ('recovery', h)
