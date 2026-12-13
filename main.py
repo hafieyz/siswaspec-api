@@ -265,7 +265,7 @@ def get_course_requirements(request: Request):
 @limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
 def create_submission(request: Request, payload: SubmissionIn):
     if honeypot_tripped(payload):
-        log.info('honeypot tripped on /api/submissions from %s', client_ip(request))
+        log.info('honeypot tripped on /api/submissions')
         return {'id': new_id('s'), 'accepted': True}
 
     sid = new_id('s')
@@ -293,7 +293,7 @@ def create_submission(request: Request, payload: SubmissionIn):
 @limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
 def create_question(request: Request, payload: QuestionIn):
     if honeypot_tripped(payload):
-        log.info('honeypot tripped on /api/qa/questions from %s', client_ip(request))
+        log.info('honeypot tripped on /api/qa/questions')
         return {'id': new_id('q'), 'accepted': True}
 
     qid = new_id('q')
@@ -316,7 +316,7 @@ def create_question(request: Request, payload: QuestionIn):
 @limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
 def create_answer(request: Request, question_id: str, payload: AnswerIn):
     if honeypot_tripped(payload):
-        log.info('honeypot tripped on /api/qa/answers from %s', client_ip(request))
+        log.info('honeypot tripped on /api/qa/answers')
         return {'id': new_id('a'), 'accepted': True}
 
     aid = new_id('a')
