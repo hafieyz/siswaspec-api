@@ -288,3 +288,33 @@ def test_login_rate_limited_per_ip(client, env, monkeypatch):
     assert codes == [401, 401, 429]
     other = {**H, 'X-Forwarded-For': '192.0.2.78'}
     assert login(client, code=code_at(env), headers=other).status_code == 204
+
+
+def test_concurrent_wrong_logins_lock_after_five(client, env, monkeypatch):
+    # Review Focus 4: parallel attempts must not slip past the lock check.
+    reached = []
+    real_verify = admin.verify_password
+
+    def counting_verify(password, stored):
+        reached.append(1)
+        return real_verify(password, stored)
+
+    monkeypatch.setattr(admin, 'verify_password', counting_verify)
+    statuses = []
+    barrier = threading.Barrier(10)
+
+    def attempt():
+        c = TestClient(main.app, base_url='https://testserver')
+        barrier.wait()
+        statuses.append(login(c, password='not-the-password', code=code_at(env)).status_code)
+
+    threads = [threading.Thread(target=attempt) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(reached) <= 5
+    assert sorted(statuses) == [401] * 5 + [429] * 5
+    assert login(client, code=code_at(env)).status_code == 429
+    env['clock']['t'] += 901
+    assert login(client, code=code_at(env)).status_code == 204

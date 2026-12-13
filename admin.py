@@ -16,6 +16,7 @@ import hmac
 import os
 import re
 import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Callable
@@ -30,6 +31,12 @@ from admin_auth import make_session, matching_step, recovery_hash, session_expir
 from request_ip import client_ip
 
 now: Callable[[], float] = time.time  # tests monkeypatch this
+
+# Serialises check-lock -> verify -> record in login, so parallel attempts
+# cannot all pass the lock check before any failure is counted (5 is exact).
+# Assumes ONE process: the Procfile runs a single uvicorn worker. With several
+# workers each would have its own lock and this guarantee would not hold.
+_login_lock = threading.Lock()
 
 ENV_NAMES = ('ADMIN_PASSWORD_HASH', 'ADMIN_TOTP_SECRET', 'ADMIN_RECOVERY_HASHES',
              'ADMIN_SESSION_KEY')
@@ -122,35 +129,38 @@ class LoginIn(BaseModel):
 @router.post('/login', status_code=204,
              dependencies=[Depends(require_write), Depends(login_rate_limit)])
 def login(request: Request, payload: LoginIn):
-    t = now()
-    until = admin_store.locked_until(t)
-    if until is not None:
-        return JSONResponse(status_code=429, content={'detail': 'Locked', 'until': iso(until)})
+    # Sync route (runs in the threadpool), so a blocking lock is fine here.
+    with _login_lock:
+        t = now()
+        until = admin_store.locked_until(t)
+        if until is not None:
+            return JSONResponse(status_code=429,
+                                content={'detail': 'Locked', 'until': iso(until)})
 
-    password_ok = verify_password(payload.password, os.environ['ADMIN_PASSWORD_HASH'])
-    match = _code_matches(payload.code.strip(), t)
-    if not password_ok:
-        detail = 'wrong password'
-    elif match is None:
-        detail = 'wrong code'
-    elif match[0] == 'step' and not admin_store.claim_step(match[1]):
-        detail = 'code already used'
-    elif match[0] == 'recovery' and not admin_store.claim_recovery(match[1]):
-        detail = 'recovery code already used'
-    else:
-        detail = ''
+        password_ok = verify_password(payload.password, os.environ['ADMIN_PASSWORD_HASH'])
+        match = _code_matches(payload.code.strip(), t)
+        if not password_ok:
+            detail = 'wrong password'
+        elif match is None:
+            detail = 'wrong code'
+        elif match[0] == 'step' and not admin_store.claim_step(match[1]):
+            detail = 'code already used'
+        elif match[0] == 'recovery' and not admin_store.claim_recovery(match[1]):
+            detail = 'recovery code already used'
+        else:
+            detail = ''
 
-    if detail:
-        admin_store.record_failure(t)
-        admin_store.log('login', False, detail=detail, ip_hash=ip_hash(request))
-        raise HTTPException(status_code=401, detail=WRONG)
+        if detail:
+            admin_store.record_failure(t)
+            admin_store.log('login', False, detail=detail, ip_hash=ip_hash(request))
+            raise HTTPException(status_code=401, detail=WRONG)
 
-    admin_store.record_success()
-    admin_store.log('login', True, detail=match[0], ip_hash=ip_hash(request))
-    response = Response(status_code=204)
-    set_session_cookie(response, make_session(os.environ['ADMIN_SESSION_KEY'], t, SESSION_TTL),
-                       SESSION_TTL)
-    return response
+        admin_store.record_success()
+        admin_store.log('login', True, detail=match[0], ip_hash=ip_hash(request))
+        response = Response(status_code=204)
+        value = make_session(os.environ['ADMIN_SESSION_KEY'], t, SESSION_TTL)
+        set_session_cookie(response, value, SESSION_TTL)
+        return response
 
 
 @router.post('/logout', status_code=204, dependencies=[Depends(require_write)])
