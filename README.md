@@ -108,6 +108,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-04_hide_test_entries.sql` | Hides the two test entries made while building the site (a review, a question and its answer) by status; nothing is deleted |
 | `2026-12-04_submission_categories_8.sql` | Reviews in all 8 course categories: replaces any CHECK on `course_category` with one that matches `CourseCategory` in `models.py` |
 | `2026-12-12_post_reports.sql` | Adds `post_reports` for "Laporkan". The report endpoints answer 503 until it has been run |
+| `2026-12-13_admin.sql` | Adds the admin dashboard's tables (login lockout, used codes, action log). See "Admin dashboard" below |
 
 ## Reported posts
 
@@ -138,6 +139,50 @@ delete from post_reports where post_id = '<id>';
 ```
 
 Remove it for good: `update ... set status = 'rejected' where id = '<id>';`
+
+## Admin dashboard
+
+A private page at `siswaspecs.com/admin` for hiding and unhiding posts. You
+sign in with a password and a Google Authenticator code. Until all four
+`ADMIN_*` variables are set, every `/admin-api` route answers 503.
+
+First-time setup:
+
+1. **Before merging**, run the migration once in Railway's database:
+   `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/2026-12-13_admin.sql`
+2. On your own computer (not a server, not CI), run:
+   `node scripts/admin-setup.mjs`
+   It asks for a password twice (at least 12 characters, typing is hidden)
+   and prints your secrets. It saves nothing to disk.
+   - In Google Authenticator, add an account by scanning a QR code or by
+     typing the setup key it printed. To see a QR code, you can run the
+     `npx qrcode-terminal '<uri>'` line it printed (optional).
+   - Save the 10 recovery codes offline (on paper or in a password manager).
+     Each one works once, in place of an Authenticator code.
+3. In Railway, open the `siswaspec-api` service → Variables, and paste the
+   four lines it printed: `ADMIN_PASSWORD_HASH`, `ADMIN_TOTP_SECRET`,
+   `ADMIN_RECOVERY_HASHES`, `ADMIN_SESSION_KEY`. Paste them nowhere else:
+   never commit them or send them in chat.
+4. Sign in at `siswaspecs.com/admin`.
+
+**Reset** (forgot the password, lost the phone, used up the recovery codes):
+run the script again and replace **all four** variables in Railway. The old
+password, Authenticator entry and recovery codes stop working; delete the
+old entry from Google Authenticator.
+
+**Locked out repeatedly**: the lockout is global on purpose (5 wrong tries
+locks sign-in for 15 minutes), so anyone who finds `/admin` can keep you out
+by guessing every 15 minutes. If that happens, run
+`update admin_state set failures = 0, locked_until = null where id = 1;` in
+the Railway database, then look at the failed `login` rows in `admin_log` to
+see what is going on.
+
+**Sign everyone out**: change only `ADMIN_SESSION_KEY` (run the script and
+copy just that line, or any new long random string). Every existing admin
+session ends; the password and codes stay the same.
+
+The admin tests need `pip install pytest` and run as part of
+`dev/test-local.sh`.
 
 ## Tests
 
