@@ -217,6 +217,35 @@ def test_moderation_counts(client, fixed_clock):
             conn.execute("delete from post_reports where post_id = 'ovw-test-r1'")
 
 
+def add_posts(rows):
+    """rows: (id suffix, university, status, is_seed)."""
+    with db.pool().connection() as conn:
+        for sfx, uni, status, seed in rows:
+            conn.execute(
+                'insert into laptop_submissions (id, name, university, course, course_category, '
+                'laptop_brand, laptop_model, ram_gb, storage_gb, price_rm, rating, review_text, '
+                "status, is_seed) values (%s, 'Aina', %s, 'CS', 'CS', 'Acer', 'Swift', 16, 512, "
+                "3000, 4, 'Bagus.', %s, %s)", ('ovw-test-u' + sfx, uni, status, seed))
+
+
+def mine(panel):
+    return [u for u in panel if u['name'].startswith('Ovw ')]
+
+
+def test_universities_panel_counts_each_exact_name(client, fixed_clock):
+    add_posts([('1', 'Ovw UPTM', 'approved', False), ('2', 'Ovw UPTM', 'approved', False),
+               ('3', 'Ovw Universiti Malaya', 'approved', False),
+               ('4', 'Ovw Universiti Malaya', 'approved', True)])
+    unis = fetch(client, fixed_clock).json()['universities']
+    assert mine(unis) == [{'name': 'Ovw UPTM', 'count': 2}, {'name': 'Ovw Universiti Malaya', 'count': 1}]
+
+
+def test_universities_panel_counts_hidden_posts(client, fixed_clock):
+    add_posts([('5', 'Ovw Kolej X', 'pending', False), ('6', 'Ovw Kolej X', 'rejected', False)])
+    unis = fetch(client, fixed_clock).json()['universities']
+    assert mine(unis) == [{'name': 'Ovw Kolej X', 'count': 2}]
+
+
 def test_balance_fields(client, fixed_clock):
     balance([(at(3), True, True, 4.82, 'USD', 3.0), (at(6), False, None, None, None, 3.0)])
     b = fetch(client, fixed_clock).json()['advisor']['balance']
