@@ -240,6 +240,15 @@ try:
     check('a review is accepted in every course_requirements category',
           len(cats) == 8 and accepted == cats, f'{len(accepted)}/{len(cats)} accepted: {cats}')
 
+    # "Lain-lain" on the site: a course that fits none of the 8 is stored as
+    # Other. It has no laptop needs, so it is NOT a course_requirements row.
+    rr = client.post('/api/submissions', json=dict(VALID_SUB, courseCategory='Other'))
+    if rr.status_code == 201:
+        created['submissions'].append(rr.json()['id'])
+    check('a review in Other is accepted (model and database)', rr.status_code == 201,
+          f'status={rr.status_code} {rr.text[:120]}')
+    check('Other has no course_requirements row', 'Other' not in cats, f'{cats}')
+
     # ------------------------------------------------------------- honeypot
     before = len(client.get('/api/submissions').json())
     r = client.post('/api/submissions', json=dict(VALID_SUB, website='http://spam.example'))
