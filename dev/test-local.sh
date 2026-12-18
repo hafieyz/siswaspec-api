@@ -25,8 +25,10 @@ trap cleanup EXIT
 
 DSN="postgresql://siswaspec@/postgres?host=$TMP&port=$PORT"
 "$PGBIN/psql" "$DSN" -q -v ON_ERROR_STOP=1 -f dev/schema.sql
+"$PGBIN/psql" "$DSN" -q -v ON_ERROR_STOP=1 -f dev/advisor-tables.sql
 for m in migrations/*.sql; do
   "$PGBIN/psql" "$DSN" -q -v ON_ERROR_STOP=1 -f "$m" >/dev/null
 done
 
 SISWASPEC_DSN="$DSN" python test_api.py
+SISWASPEC_DSN="$DSN" python -m pytest -q test_admin_auth.py test_admin.py test_admin_setup.py test_admin_overview.py test_fixes.py

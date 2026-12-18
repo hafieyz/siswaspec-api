@@ -14,8 +14,10 @@ from pydantic import BaseModel, Field, field_validator
 
 # The 8 categories of course_requirements v2. Reviews in the 4 newer ones fill
 # the gaps the AI advisor and Quick Match currently cover from specs only.
+# 'Other' ("Lain-lain" on the site) is for a course that fits none of them: it
+# has no course_requirements row, so it never sets laptop needs.
 CourseCategory = Literal['CS', 'Data-Science-AI', 'Engineering', 'Architecture', 'Art-Design',
-                         'Multimedia-Film', 'Health-Medicine', 'Business-Humanities']
+                         'Multimedia-Film', 'Health-Medicine', 'Business-Humanities', 'Other']
 TipCategory = Literal['CS', 'Engineering', 'Art-Design', 'Business-Humanities', 'General']
 
 
