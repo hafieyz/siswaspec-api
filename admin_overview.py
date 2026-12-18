@@ -166,6 +166,17 @@ def _moderation(conn, now: datetime, first: date, today: date) -> dict:
     return {'reported': row['reported'], 'hidden': row['hidden']}
 
 
+def _universities(conn, now: datetime, first: date, today: date) -> list[dict]:
+    # Every university name students wrote, with its count: all statuses,
+    # seed rows excluded. The admin page hides the names on the site's list,
+    # so what is left is what the list is missing (docs/specs/university-list.md
+    # in the site repo). Submissions only: questions have no university.
+    rows = conn.execute(
+        'select university as name, count(*)::int as count from laptop_submissions '
+        'where not is_seed group by university order by 2 desc, 1').fetchall()
+    return [{'name': r['name'], 'count': r['count']} for r in rows]
+
+
 def overview(conn, now: datetime) -> dict:
     """Every panel for the Overview; a panel whose query fails is None."""
     today = now.astimezone(MYT).date()
@@ -175,4 +186,5 @@ def overview(conn, now: datetime) -> dict:
         'advisor': _panel(conn, 'advisor', _advisor, now, first, today),
         'clicks': _panel(conn, 'clicks', _clicks, now, first, today),
         'moderation': _panel(conn, 'moderation', _moderation, now, first, today),
+        'universities': _panel(conn, 'universities', _universities, now, first, today),
     }
