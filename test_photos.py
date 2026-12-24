@@ -86,3 +86,85 @@ def test_too_many_pixels_refused_before_decoding(monkeypatch):
     with pytest.raises(BadPhoto):
         clean(data)
     assert photo_image.MAX_PIXELS == 12_000_000 and photo_image.MAX_BYTES == 3_000_000
+
+
+# ------------------------------------------------------------------ bucket ---
+import photo_store  # noqa: E402
+
+BUCKET_ENV = {
+    'PHOTO_BUCKET': 'photos-x1', 'PHOTO_ENDPOINT': 'https://t3.storageapi.dev',
+    'PHOTO_REGION': 'auto', 'PHOTO_ACCESS_KEY_ID': 'made-up-id',
+    'PHOTO_SECRET_ACCESS_KEY': 'made-up-secret',
+}
+
+
+@pytest.fixture
+def bucket_env(monkeypatch):
+    for name, value in BUCKET_ENV.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_enabled_needs_all_five(monkeypatch, bucket_env):
+    assert photo_store.enabled()
+    for name, value in BUCKET_ENV.items():
+        monkeypatch.setenv(name, '')
+        assert not photo_store.enabled()
+        monkeypatch.setenv(name, value)
+    assert photo_store.enabled()
+
+
+def test_signed_url_host_and_life(bucket_env):
+    url = urlsplit(photo_store.signed_url('reviews/a-card.webp'))
+    assert (url.scheme, url.netloc, url.path) == (
+        'https', 'photos-x1.t3.storageapi.dev', '/reviews/a-card.webp')
+    query = parse_qs(url.query)
+    assert query['X-Amz-Expires'] == ['600']
+    assert query['X-Amz-Algorithm'] == ['AWS4-HMAC-SHA256']
+    assert 'made-up-secret' not in url.query
+
+
+def test_client_is_reused_until_a_setting_changes(monkeypatch, bucket_env):
+    first = photo_store._client()  # building one takes about 45 ms
+    assert photo_store._client() is first
+    monkeypatch.setenv('PHOTO_ACCESS_KEY_ID', 'rotated-id')
+    assert photo_store._client() is not first
+
+
+class StubClient:
+    def __init__(self, error=None):
+        self.calls, self.error = [], error
+
+    def _call(self, name, kw):
+        self.calls.append((name, kw))
+        if self.error:
+            raise self.error
+
+    def put_object(self, **kw):
+        self._call('put', kw)
+
+    def delete_object(self, **kw):
+        self._call('delete', kw)
+
+
+def test_put_and_delete(monkeypatch, bucket_env):
+    stub = StubClient()
+    monkeypatch.setattr(photo_store, '_client', lambda: stub)
+    photo_store.put('reviews/a-full.webp', b'x')
+    photo_store.delete(['reviews/a-full.webp', 'reviews/a-card.webp'])
+    assert stub.calls == [
+        ('put', {'Bucket': 'photos-x1', 'Key': 'reviews/a-full.webp', 'Body': b'x',
+                 'ContentType': 'image/webp'}),
+        ('delete', {'Bucket': 'photos-x1', 'Key': 'reviews/a-full.webp'}),
+        ('delete', {'Bucket': 'photos-x1', 'Key': 'reviews/a-card.webp'}),
+    ]
+
+
+def test_errors_become_store_down(monkeypatch, bucket_env):
+    from botocore.exceptions import ClientError, EndpointConnectionError
+    for error in (EndpointConnectionError(endpoint_url='x'),
+                  ClientError({'Error': {'Code': 'AccessDenied'}}, 'PutObject')):
+        monkeypatch.setattr(photo_store, '_client', lambda e=error: StubClient(e))
+        with pytest.raises(photo_store.StoreDown):
+            photo_store.put('reviews/a-full.webp', b'x')
+        with pytest.raises(photo_store.StoreDown):
+            photo_store.delete(['reviews/a-full.webp'])
