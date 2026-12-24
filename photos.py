@@ -11,7 +11,6 @@ import hashlib
 import hmac
 import logging
 import secrets
-import threading
 
 import psycopg
 
@@ -23,9 +22,6 @@ log = logging.getLogger('siswaspec')
 
 CODE_MINUTES = 30
 WAITING_MAX = 200
-
-# Decoding a large picture takes tens of MB; two at a time is plenty.
-_cleaning = threading.Semaphore(2)
 
 
 class BadCode(Exception):
@@ -63,7 +59,8 @@ def issue_code(submission_id: str) -> str | None:
     return code
 
 
-def _check(submission_id: str, code: str) -> None:
+def check(submission_id: str, code: str) -> None:
+    """Raise BadCode or Paused. Cheap, so it runs before the photo is read."""
     with db.pool().connection() as conn:
         waiting = conn.execute(
             "select count(*) as n from submission_photos where status = 'pending'").fetchone()['n']
@@ -79,9 +76,8 @@ def _check(submission_id: str, code: str) -> None:
 def save(submission_id: str, code: str, data: bytes) -> None:
     """Clean and store one photo as 'pending'. The code is spent only when
     everything else has worked, so a failed upload can be tried again."""
-    _check(submission_id, code)
-    with _cleaning:
-        full, card = photo_image.clean(data)
+    check(submission_id, code)
+    full, card = photo_image.clean(data)
     file_key = secrets.token_hex(16)
     names = keys(file_key)
     saved = False

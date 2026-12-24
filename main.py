@@ -12,12 +12,14 @@ Security posture (Q2 = Option 1, public rate-limited writes):
     default flip rather than a change in the hot path.
   * Errors return a generic message; tracebacks are logged, never serialised.
 """
+import asyncio
 import hashlib
 import logging
 import os
 import secrets
 import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -29,6 +31,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from starlette.concurrency import run_in_threadpool
+from starlette.requests import ClientDisconnect
 
 import admin
 import db
@@ -133,6 +136,13 @@ PHOTO_LIMIT = os.environ.get('SISWASPEC_PHOTO_LIMIT', '3/minute;20/day')
 GLOBAL_PHOTO_LIMIT = os.environ.get('SISWASPEC_GLOBAL_PHOTO_LIMIT', '30/minute')
 GLOBAL_PHOTO_KEY = lambda request: 'global-photo'  # noqa: E731 - intentional constant key
 PHOTO_READ_LIMIT = os.environ.get('SISWASPEC_PHOTO_READ_LIMIT', '600/minute')
+
+# Photos are cleaned and stored on their own two threads. The shared threads
+# answer every other route, so stuck uploads must never hold those.
+PHOTO_BODY_SECONDS = 60
+PHOTO_QUEUE_MAX = 8  # being handled or waiting for a thread; the rest get 503
+photo_threads = ThreadPoolExecutor(max_workers=2, thread_name_prefix='photo')
+photos_in_hand = 0  # only touched on the event loop
 
 # Helpful votes get the same kind of floor: a global cap no forged header can
 # reset (site audit, 2026-12-08). Sized well above real traffic.
@@ -324,25 +334,43 @@ def create_submission(request: Request, payload: SubmissionIn):
 
 
 async def read_capped(request: Request, limit: int) -> bytes:
-    """The raw body, or 413 as soon as it passes the limit."""
+    """The raw body, or 413 as soon as it passes the limit, 408 if it stalls."""
     body = bytearray()
-    async for chunk in request.stream():
-        body += chunk
-        if len(body) > limit:
-            raise HTTPException(status_code=413, detail='photo too large')
+    try:
+        async with asyncio.timeout(PHOTO_BODY_SECONDS):
+            async for chunk in request.stream():
+                body += chunk
+                if len(body) > limit:
+                    raise HTTPException(status_code=413, detail='photo too large')
+    except TimeoutError:
+        raise HTTPException(status_code=408, detail='upload too slow')
+    except ClientDisconnect:  # a phone lost its signal: nobody to answer
+        raise HTTPException(status_code=400, detail='upload stopped')
     return bytes(body)
 
 
+async def save_photo(submission_id: str, code: str, data: bytes) -> None:
+    global photos_in_hand
+    if photos_in_hand >= PHOTO_QUEUE_MAX:
+        raise HTTPException(status_code=503, detail='photos are busy')
+    photos_in_hand += 1
+    try:
+        await asyncio.get_running_loop().run_in_executor(
+            photo_threads, photos.save, submission_id, code, data)
+    finally:
+        photos_in_hand -= 1
+
+
 @app.post('/api/submissions/{submission_id}/photo', status_code=201)
-@limiter.limit(PHOTO_LIMIT)
 @limiter.limit(GLOBAL_PHOTO_LIMIT, key_func=GLOBAL_PHOTO_KEY)
+@limiter.limit(PHOTO_LIMIT)  # nearest the function = checked first, so refusals cost others nothing
 async def upload_photo(request: Request, submission_id: str):
     if not photo_store.enabled():
         raise HTTPException(status_code=503, detail='photos not available')
-    data = await read_capped(request, photo_image.MAX_BYTES)
+    code = request.headers.get('x-photo-code', '')
     try:
-        await run_in_threadpool(photos.save, submission_id,
-                                request.headers.get('x-photo-code', ''), data)
+        await run_in_threadpool(photos.check, submission_id, code)
+        await save_photo(submission_id, code, await read_capped(request, photo_image.MAX_BYTES))
     except photos.BadCode:
         raise HTTPException(status_code=403, detail='upload code not valid')
     except photos.Paused:

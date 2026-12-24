@@ -211,6 +211,9 @@ Setting it up: [`docs/review-photos-setup.md`](docs/review-photos-setup.md).
   are both approved. Deleting hides it first, so a bucket failure can never
   leave a removed photo on show; it stays in the waiting list for another try.
 - Uploads pause while 200 photos wait for approval.
+- Uploads use two threads of their own and at most 8 at a time, so hostile or
+  stuck ones cannot slow reviews down. A JPEG with over 100 scans is refused:
+  a crafted one can take minutes to decode.
 
 ## Tests
 

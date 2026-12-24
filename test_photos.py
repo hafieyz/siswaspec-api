@@ -80,6 +80,15 @@ def test_not_a_photo(data):
         clean(data)
 
 
+def test_jpeg_with_endless_scans_refused():
+    # A 3 MB file with 100,000 near-empty scans took 99 s of CPU to decode.
+    good = jpeg(64, 64, progressive=True)
+    assert opened(clean(good)[0]).size == (64, 64)
+    last = good.rindex(b'\xff\xda')
+    with pytest.raises(BadPhoto):
+        clean(good[:-2] + good[last:-2] * 200 + good[-2:])
+
+
 def test_too_many_pixels_refused_before_decoding(monkeypatch):
     data = encode(Image.new('L', (4000, 3001)), 'PNG')
     monkeypatch.setattr(Image.Image, 'load', lambda self: pytest.fail('decoded'))
@@ -534,3 +543,94 @@ def test_admin_photos_off_or_no_tables(owner, store, monkeypatch):
         assert act(owner, 'x', 'delete').status_code == 503
     finally:
         run('alter table sp_away rename to submission_photos')
+
+
+# ------------------------------------------------------- hostile uploads ---
+import asyncio  # noqa: E402
+
+import httpx  # noqa: E402
+
+
+def on_one_loop(work):
+    """Run work(http) with every request on one event loop, as in production."""
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                     base_url='http://test') as http:
+            return await work(http)
+    return asyncio.run(go())
+
+
+def test_stuck_uploads_leave_the_rest_working(client, store, monkeypatch):
+    sid, code = post_review(client)
+    release, real = threading.Event(), photo_image.clean
+
+    def stuck(data):
+        release.wait(20)
+        return real(data)
+    monkeypatch.setattr(photo_image, 'clean', stuck)
+
+    async def work(http):
+        uploads = [asyncio.create_task(http.post(
+            f'/api/submissions/{sid}/photo', headers={'X-Photo-Code': code},
+            content=jpeg(90, 60))) for _ in range(45)]
+        try:
+            await asyncio.sleep(1)
+            reviews = await asyncio.wait_for(http.get('/api/submissions'), 5)
+        finally:
+            release.set()
+        return reviews.status_code, [r.status_code for r in await asyncio.gather(*uploads)]
+    reviews, uploads = on_one_loop(work)
+    assert reviews == 200
+    assert uploads.count(201) == 1 and uploads.count(503) == 45 - main.PHOTO_QUEUE_MAX
+    assert len(store.files) == 2
+    assert upload(client, *post_review(client)).status_code == 201  # places were given back
+
+
+def test_body_not_read_without_a_good_code(client, store):
+    sid, _ = post_review(client)
+    read = []
+
+    async def body():
+        read.append(1)
+        yield b'x'
+    r = on_one_loop(lambda http: http.post(
+        f'/api/submissions/{sid}/photo', headers={'X-Photo-Code': 'wrong'}, content=body()))
+    assert r.status_code == 403 and read == []
+
+
+def test_slow_body_is_cut_off(client, store, monkeypatch):
+    sid, code = post_review(client)
+    monkeypatch.setattr(main, 'PHOTO_BODY_SECONDS', 0.2, raising=False)
+
+    async def body():
+        yield b'x'
+        await asyncio.sleep(3)
+        yield b'x'
+    r = on_one_loop(lambda http: http.post(
+        f'/api/submissions/{sid}/photo', headers={'X-Photo-Code': code}, content=body()))
+    assert r.status_code == 408
+    assert upload(client, sid, code).status_code == 201
+
+
+def test_dropped_upload_is_not_a_server_error():
+    async def gone():
+        return {'type': 'http.disconnect'}
+    request = main.Request({'type': 'http', 'method': 'POST', 'headers': []}, gone)
+    with pytest.raises(main.HTTPException) as error:
+        asyncio.run(main.read_capped(request, 10))
+    assert error.value.status_code == 400
+
+
+def test_one_visitor_cannot_use_up_everyones_uploads():
+    script = (
+        'import main\n'
+        'from fastapi.testclient import TestClient\n'
+        'c = TestClient(main.app)\n'
+        "def post(ip): return c.post('/api/submissions/x/photo', content=b'x', "
+        "headers={'X-Forwarded-For': ip}).status_code\n"
+        "print([post('203.0.113.1') for _ in range(35)].count(503), post('203.0.113.2'))\n"
+        'main.db.pool().close()\n')
+    clean_env = {k: v for k, v in os.environ.items() if 'PHOTO' not in k}
+    out = subprocess.run([sys.executable, '-c', script], env=clean_env, text=True,
+                         capture_output=True, timeout=60)
+    assert out.stdout.split() == ['3', '503'], out.stderr
