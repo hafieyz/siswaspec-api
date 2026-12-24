@@ -58,6 +58,7 @@ def submission_out(r: dict) -> dict:
         'helpfulCount': r['helpful_count'],
         'isSeed': r['is_seed'],
         'createdAt': r['created_at'],
+        'hasPhoto': r.get('has_photo', False),
     }
 
 

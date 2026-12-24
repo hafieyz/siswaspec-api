@@ -20,16 +20,21 @@ import threading
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
+from starlette.concurrency import run_in_threadpool
 
 import admin
 import db
+import photo_image
+import photo_store
+import photos
 from models import (AnswerIn, CourseRequirementOut, QuestionIn, QuestionOut,
                     SubmissionIn, SubmissionOut, TipOut)
 from request_ip import client_ip
@@ -71,7 +76,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=['GET', 'POST', 'OPTIONS'],
-    allow_headers=['Content-Type'],
+    allow_headers=['Content-Type', 'X-Photo-Code'],
     max_age=600,
 )
 app.include_router(admin.router)
@@ -120,6 +125,14 @@ GLOBAL_WRITE_LIMIT = os.environ.get('SISWASPEC_GLOBAL_WRITE_LIMIT', '60/minute')
 # app.state registration and only one RateLimitExceeded handler would be active,
 # so the other's 429 would surface as an unhandled 500.
 GLOBAL_KEY = lambda request: 'global'  # noqa: E731 - intentional constant key
+
+# Photo uploads. Students on one campus can share a connection, so 20 a day is
+# as low as this should go. Views get their own generous limit: one page shows
+# many photos, and they must not use up READ_LIMIT.
+PHOTO_LIMIT = os.environ.get('SISWASPEC_PHOTO_LIMIT', '3/minute;20/day')
+GLOBAL_PHOTO_LIMIT = os.environ.get('SISWASPEC_GLOBAL_PHOTO_LIMIT', '30/minute')
+GLOBAL_PHOTO_KEY = lambda request: 'global-photo'  # noqa: E731 - intentional constant key
+PHOTO_READ_LIMIT = os.environ.get('SISWASPEC_PHOTO_READ_LIMIT', '600/minute')
 
 # Helpful votes get the same kind of floor: a global cap no forged header can
 # reset (site audit, 2026-12-08). Sized well above real traffic.
@@ -215,6 +228,20 @@ def health():
 @app.get('/api/submissions', response_model=list[SubmissionOut])
 @limiter.limit(READ_LIMIT)
 def get_submissions(request: Request):
+    if photo_store.enabled():
+        try:
+            with db.pool().connection() as conn:
+                rows = conn.execute("""
+                    select s.*, (p.submission_id is not null) as has_photo
+                    from laptop_submissions s
+                    left join submission_photos p
+                        on p.submission_id = s.id and p.status = 'approved'
+                    where s.status = 'approved' and not s.is_seed
+                    order by s.created_at desc
+                """).fetchall()
+            return [db.submission_out(r) for r in rows]
+        except psycopg.errors.UndefinedTable:
+            log.error('photos: tables missing; run migrations/2026-12-24_review_photos.sql')
     with db.pool().connection() as conn:
         with conn.cursor() as cur:
             cur.execute("""
@@ -291,7 +318,55 @@ def create_submission(request: Request, payload: SubmissionIn):
                       payload.rating, payload.reviewText))
     except psycopg.errors.CheckViolation:
         raise HTTPException(status_code=400, detail='a field failed validation')
-    return {'id': sid, 'accepted': True}
+    # After the review is committed: a photo problem can never lose a review.
+    code = photos.issue_code(sid)
+    return {'id': sid, 'accepted': True, **({'photoCode': code} if code else {})}
+
+
+async def read_capped(request: Request, limit: int) -> bytes:
+    """The raw body, or 413 as soon as it passes the limit."""
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise HTTPException(status_code=413, detail='photo too large')
+    return bytes(body)
+
+
+@app.post('/api/submissions/{submission_id}/photo', status_code=201)
+@limiter.limit(PHOTO_LIMIT)
+@limiter.limit(GLOBAL_PHOTO_LIMIT, key_func=GLOBAL_PHOTO_KEY)
+async def upload_photo(request: Request, submission_id: str):
+    if not photo_store.enabled():
+        raise HTTPException(status_code=503, detail='photos not available')
+    data = await read_capped(request, photo_image.MAX_BYTES)
+    try:
+        await run_in_threadpool(photos.save, submission_id,
+                                request.headers.get('x-photo-code', ''), data)
+    except photos.BadCode:
+        raise HTTPException(status_code=403, detail='upload code not valid')
+    except photos.Paused:
+        raise HTTPException(status_code=503, detail='photos are paused')
+    except photo_image.BadPhoto:
+        raise HTTPException(status_code=422, detail='not a readable photo')
+    except photo_store.StoreDown:
+        log.exception('photos: bucket not reachable')
+        raise HTTPException(status_code=503, detail='photos not available')
+    except psycopg.errors.UndefinedTable:
+        log.error('photos: tables missing; run migrations/2026-12-24_review_photos.sql')
+        raise HTTPException(status_code=503, detail='photos not available')
+    return {'accepted': True}
+
+
+@app.get('/api/submissions/{submission_id}/photo')
+@limiter.limit(PHOTO_READ_LIMIT)
+def get_photo(request: Request, submission_id: str, size: Literal['card', 'full'] = 'card'):
+    url = photos.public_url(submission_id, size)
+    if url is None:
+        raise HTTPException(status_code=404, detail='photo not found')
+    # Remembered for 5 minutes, less than the link's 10.
+    return RedirectResponse(url, status_code=302,
+                            headers={'Cache-Control': 'private, max-age=300'})
 
 
 @app.post('/api/qa/questions', status_code=201)

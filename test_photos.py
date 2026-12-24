@@ -168,3 +168,254 @@ def test_errors_become_store_down(monkeypatch, bucket_env):
             photo_store.put('reviews/a-full.webp', b'x')
         with pytest.raises(photo_store.StoreDown):
             photo_store.delete(['reviews/a-full.webp'])
+
+
+# --------------------------------------------------------- upload and view ---
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+import db  # noqa: E402
+import main  # noqa: E402
+import photos  # noqa: E402
+
+REVIEW = {'name': 'Aina', 'university': 'UM', 'course': 'CS', 'courseCategory': 'CS',
+          'laptopBrand': 'Acer', 'laptopModel': 'Photo Test', 'ramGb': 16, 'storageGb': 512,
+          'priceRm': 3000, 'rating': 4, 'reviewText': 'Bagus.'}
+
+
+class FakeStore:
+    def __init__(self):
+        self.files, self.down, self.fail_after = {}, False, None
+
+    def put(self, key, data):
+        if self.down or (self.fail_after is not None and len(self.files) >= self.fail_after):
+            raise photo_store.StoreDown('put failed')
+        self.files[key] = data
+
+    def delete(self, keys):
+        if self.down:
+            raise photo_store.StoreDown('delete failed')
+        for key in keys:
+            self.files.pop(key, None)
+
+    def signed_url(self, key):
+        return f'https://bucket.test/{key}?signed'
+
+
+@pytest.fixture
+def store(monkeypatch, bucket_env):
+    fake = FakeStore()
+    for name in ('put', 'delete', 'signed_url'):
+        monkeypatch.setattr(photo_store, name, getattr(fake, name))
+    yield fake
+    run("delete from laptop_submissions where laptop_model = 'Photo Test'")
+
+
+def run(sql, *args):
+    with db.pool().connection() as conn:
+        cur = conn.execute(sql, args)
+        return cur.fetchall() if cur.description else None
+
+
+def post_review(client):
+    r = client.post('/api/submissions', json=REVIEW)
+    assert r.status_code == 201
+    return r.json()['id'], r.json().get('photoCode')
+
+
+def upload(client, sid, code, data=None):
+    headers = {'Content-Type': 'image/jpeg'}
+    if code is not None:
+        headers['X-Photo-Code'] = code
+    return client.post(f'/api/submissions/{sid}/photo', headers=headers,
+                       content=jpeg(900, 600) if data is None else data)
+
+
+def view(client, sid, size='card'):
+    return client.get(f'/api/submissions/{sid}/photo', params={'size': size},
+                      follow_redirects=False)
+
+
+def listed_review(client, sid):
+    return next((s for s in client.get('/api/submissions').json() if s['id'] == sid), None)
+
+
+def approve(sid):
+    run("update submission_photos set status = 'approved' where submission_id = %s", sid)
+
+
+def test_review_reply_has_code_only_when_on(client, store, monkeypatch):
+    assert len(post_review(client)[1]) >= 32
+    r = client.post('/api/submissions', json={**REVIEW, 'website': 'bot'})
+    assert r.status_code == 201 and 'photoCode' not in r.json()
+    monkeypatch.setenv('PHOTO_BUCKET', '')
+    assert post_review(client)[1] is None
+
+
+def test_upload_waits_for_approval(client, store):
+    sid, code = post_review(client)
+    r = upload(client, sid, code)
+    assert (r.status_code, r.json()) == (201, {'accepted': True})
+    assert sorted(k.rsplit('-', 1)[1] for k in store.files) == ['card.webp', 'full.webp']
+    assert listed_review(client, sid)['hasPhoto'] is False
+    assert view(client, sid).status_code == 404
+    assert code not in str(run('select * from photo_upload_codes'))
+
+
+def test_code_rules(client, store):
+    sid, code = post_review(client)
+    _, other = post_review(client)
+    for bad in (None, '', 'wrong', other, 'é' * 5):
+        headers = {} if bad is None else {'X-Photo-Code': bad.encode('latin-1')}
+        r = client.post(f'/api/submissions/{sid}/photo', headers=headers, content=jpeg(9, 9))
+        assert r.status_code == 403, bad
+    run("update photo_upload_codes set expires_at = expires_at - interval '31 minutes'")
+    assert upload(client, sid, code).status_code == 403
+    assert upload(client, 'nope', code).status_code == 403
+    assert store.files == {}
+
+
+def test_failed_upload_keeps_code(client, store):
+    sid, code = post_review(client)
+    assert upload(client, sid, code, b'<svg/>').status_code == 422
+    assert upload(client, sid, code).status_code == 201
+
+
+def test_same_upload_twice(client, store):
+    sid, code = post_review(client)
+    assert [upload(client, sid, code).status_code for _ in range(2)] == [201, 403]
+    assert len(store.files) == 2
+    assert len(run('select 1 from submission_photos where submission_id = %s', sid)) == 1
+
+
+def test_two_uploads_at_once(client, store, monkeypatch):
+    sid, code = post_review(client)
+    barrier, real = threading.Barrier(2, timeout=10), photo_image.clean
+
+    def together(data):
+        barrier.wait()  # both have passed the code check by now
+        return real(data)
+    monkeypatch.setattr(photo_image, 'clean', together)
+    results = []
+
+    def one():
+        try:
+            photos.save(sid, code, jpeg(90, 60))
+            results.append('saved')
+        except photos.BadCode:
+            results.append('refused')
+    threads = [threading.Thread(target=one) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sorted(results) == ['refused', 'saved']
+    key = run('select file_key from submission_photos where submission_id = %s', sid)[0]['file_key']
+    assert sorted(store.files) == [f'reviews/{key}-card.webp', f'reviews/{key}-full.webp']
+
+
+def test_too_big_413(client, store):
+    sid, code = post_review(client)
+    assert upload(client, sid, code, b'x' * 3_000_001).status_code == 413
+
+    def endless():  # no Content-Length: must stop reading at the cap
+        for _ in range(8):
+            yield b'x' * 500_000
+    assert upload(client, sid, code, endless()).status_code == 413
+    assert upload(client, sid, code).status_code == 201
+
+
+def test_bucket_down_503_keeps_code(client, store):
+    sid, code = post_review(client)
+    store.down = True
+    assert upload(client, sid, code).status_code == 503
+    store.down, store.fail_after = False, 1  # the second file fails
+    assert upload(client, sid, code).status_code == 503
+    assert store.files == {}
+    store.fail_after = None
+    assert upload(client, sid, code).status_code == 201
+
+
+def test_paused_when_too_many_wait(client, store, monkeypatch):
+    assert photos.WAITING_MAX == 200
+    monkeypatch.setattr(photos, 'WAITING_MAX', 1)
+    first, second = post_review(client), post_review(client)
+    assert upload(client, *first).status_code == 201
+    r = upload(client, *second)
+    assert (r.status_code, r.json()['detail']) == (503, 'photos are paused')
+    assert post_review(client)[0]
+    approve(first[0])
+    assert upload(client, *second).status_code == 201
+
+
+def test_public_needs_both_approved(client, store):
+    sid, code = post_review(client)
+    upload(client, sid, code)
+    approve(sid)
+    assert view(client, sid).status_code == 302 and listed_review(client, sid)['hasPhoto'] is True
+    run("update laptop_submissions set status = 'pending' where id = %s", sid)
+    assert view(client, sid).status_code == 404 and listed_review(client, sid) is None
+    run("update laptop_submissions set status = 'approved' where id = %s", sid)
+    assert view(client, sid).status_code == 302
+    run("update submission_photos set status = 'deleting' where submission_id = %s", sid)
+    assert view(client, sid).status_code == 404 and listed_review(client, sid)['hasPhoto'] is False
+
+
+def test_redirect_headers(client, store):
+    sid, code = post_review(client)
+    upload(client, sid, code)
+    approve(sid)
+    for size in ('card', 'full'):
+        r = view(client, sid, size)
+        assert r.headers['cache-control'] == 'private, max-age=300'
+        assert r.headers['location'].startswith('https://bucket.test/reviews/')
+        assert r.headers['location'].endswith(f'-{size}.webp?signed')
+    assert view(client, sid, 'huge').status_code == 422
+
+
+def test_code_never_listed(client, store):
+    _, code = post_review(client)
+    text = client.get('/api/submissions').text
+    assert 'photoCode' not in text and code not in text
+
+
+def test_off_or_no_tables(client, store, monkeypatch):
+    sid, code = post_review(client)
+    upload(client, sid, code)
+    approve(sid)
+    monkeypatch.setenv('PHOTO_BUCKET', '')
+    assert listed_review(client, sid)['hasPhoto'] is False
+    assert view(client, sid).status_code == 404 and upload(client, sid, code).status_code == 503
+    monkeypatch.setenv('PHOTO_BUCKET', 'photos-x1')
+    run('alter table submission_photos rename to sp_away')
+    run('alter table photo_upload_codes rename to puc_away')
+    try:
+        assert listed_review(client, sid)['hasPhoto'] is False
+        new, no_code = post_review(client)
+        assert no_code is None and listed_review(client, new)
+        assert upload(client, new, 'x').status_code == 503
+        assert view(client, sid).status_code == 404
+    finally:
+        run('alter table sp_away rename to submission_photos')
+        run('alter table puc_away rename to photo_upload_codes')
+
+
+def test_default_limits():
+    # A fresh process, because the limits are read when main is imported.
+    script = (
+        'import main\n'
+        'from fastapi.testclient import TestClient\n'
+        'c = TestClient(main.app)\n'
+        'print(main.PHOTO_LIMIT, main.GLOBAL_PHOTO_LIMIT, main.PHOTO_READ_LIMIT)\n'
+        "print([c.post('/api/submissions/x/photo', content=b'x').status_code for _ in range(4)])\n"
+        'main.db.pool().close()\n')
+    clean_env = {k: v for k, v in os.environ.items() if 'PHOTO' not in k}
+    out = subprocess.run([sys.executable, '-c', script], env=clean_env, text=True,
+                         capture_output=True, timeout=60)
+    assert out.stdout.splitlines() == ['3/minute;20/day 30/minute 600/minute',
+                                       '[503, 503, 503, 429]'], out.stderr
+
+
+def test_cors_allows_code_header(client):
+    r = client.options('/api/submissions/x/photo', headers={
+        'Origin': 'https://siswaspecs.com', 'Access-Control-Request-Method': 'POST',
+        'Access-Control-Request-Headers': 'content-type,x-photo-code'})
+    assert r.status_code == 200 and 'x-photo-code' in r.headers['access-control-allow-headers'].lower()
