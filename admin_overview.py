@@ -1,5 +1,5 @@
 """The data behind GET /admin-api/overview: DeepSeek balance, Tanya activity,
-shop taps and moderation counts.
+shop taps (online and nearby shops) and moderation counts.
 
 The advisor's tables (advisor_balance, advisor_spend, advisor_counters) are
 created by the advisor repo's migrations and read here over the owner
@@ -155,6 +155,24 @@ def _clicks(conn, now: datetime, first: date, today: date) -> dict:
     return out
 
 
+def _shop_taps(conn, now: datetime, first: date, today: date) -> dict:
+    # The buttons every nearby shop has. Partner shops' other buttons (step 2)
+    # are left out so the figure means one thing.
+    shops: dict[str, dict] = {}
+    last7 = last30 = 0
+    for r in conn.execute(
+            'select shop_id, kind, sum(count)::int as n, '
+            'coalesce(sum(count) filter (where day >= %s), 0)::int as recent from shop_taps '
+            "where kind in ('directions', 'phone') and day between %s and %s "
+            'group by shop_id, kind', (first, today - timedelta(days=29), today)).fetchall():
+        shop = shops.setdefault(r['shop_id'], {'directions': 0, 'phone': 0})
+        shop[r['kind']] = r['n']
+        last30 += r['n']
+        last7 += r['recent']
+    top = sorted(shops.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))[:10]
+    return {'last7': last7, 'last30': last30, 'topShops': [{'id': k, **v} for k, v in top]}
+
+
 def _moderation(conn, now: datetime, first: date, today: date) -> dict:
     # Imported here: admin imports this module, and its _POSTS is the one
     # definition of what a post is (seed rows excluded).
@@ -185,6 +203,7 @@ def overview(conn, now: datetime) -> dict:
         'generatedAt': _iso(now),
         'advisor': _panel(conn, 'advisor', _advisor, now, first, today),
         'clicks': _panel(conn, 'clicks', _clicks, now, first, today),
+        'shopTaps': _panel(conn, 'shopTaps', _shop_taps, now, first, today),
         'moderation': _panel(conn, 'moderation', _moderation, now, first, today),
         'universities': _panel(conn, 'universities', _universities, now, first, today),
     }
