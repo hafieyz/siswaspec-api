@@ -119,3 +119,50 @@ def public_url(submission_id: str, size: str) -> str | None:
     except psycopg.errors.UndefinedTable:
         return None
     return photo_store.signed_url(keys(row['file_key'])[size]) if row else None
+
+
+# ------------------------------------------------------------------- owner ---
+_LIST = """
+    select p.submission_id, p.file_key, p.status, p.created_at, s.name,
+           s.laptop_brand || ' ' || s.laptop_model as title, s.review_text,
+           s.status as review_status
+    from submission_photos p join laptop_submissions s on s.id = p.submission_id
+"""
+
+
+def for_owner() -> tuple[list[dict], list[dict]]:
+    """(waiting, approved). An unfinished delete waits with the new photos."""
+    with db.pool().connection() as conn:
+        waiting = conn.execute(_LIST + "where p.status <> 'approved' "
+                               'order by p.created_at, p.submission_id limit 200').fetchall()
+        approved = conn.execute(_LIST + "where p.status = 'approved' order by p.approved_at desc "
+                                'nulls last, p.submission_id limit 200').fetchall()
+    return waiting, approved
+
+
+def approve(submission_id: str) -> bool:
+    with db.pool().connection() as conn:
+        return conn.execute(
+            "update submission_photos set status = 'approved', approved_at = now() "
+            "where submission_id = %s and status = 'pending'", (submission_id,)).rowcount == 1
+
+
+def start_delete(submission_id: str) -> dict | None:
+    """Take the photo out of public view first, whatever the bucket does next.
+    Returns its file_key and whether it had been approved, or None."""
+    with db.pool().connection() as conn:
+        row = conn.execute('select file_key, approved_at is not null as was_approved '
+                           'from submission_photos where submission_id = %s for update',
+                           (submission_id,)).fetchone()
+        if row:
+            conn.execute("update submission_photos set status = 'deleting' "
+                         'where submission_id = %s', (submission_id,))
+    return row
+
+
+def finish_delete(submission_id: str, file_key: str) -> None:
+    """Delete both files, then the row. StoreDown leaves the row for a retry."""
+    photo_store.delete(list(keys(file_key).values()))
+    with db.pool().connection() as conn:
+        conn.execute('delete from submission_photos where submission_id = %s and file_key = %s',
+                     (submission_id, file_key))

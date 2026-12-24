@@ -29,6 +29,8 @@ check working unchanged.
 | POST | `/api/qa/{id}/answers` | none, rate-limited |
 | POST | `/api/submissions/{id}/helpful` | none, rate-limited |
 | POST | `/api/submissions/{id}/report` | none, rate-limited ("Laporkan") |
+| POST | `/api/submissions/{id}/photo` | one-time code from posting the review, rate-limited |
+| GET | `/api/submissions/{id}/photo?size=card\|full` | none; approved photos only |
 | POST | `/api/qa/{id}/report` | none, rate-limited |
 | POST | `/api/qa/answers/{id}/report` | none, rate-limited |
 
@@ -80,6 +82,10 @@ a change to the hot read path.
 | `SISWASPEC_REPORT_LIMIT` | per visitor, default `10/minute` |
 | `SISWASPEC_GLOBAL_REPORT_LIMIT` | all visitors together, default `60/minute` |
 | `SISWASPEC_IP_SALT` | long random string for hashing reporters. **Secret.** Without it a random salt is used until the next restart |
+| `PHOTO_BUCKET`, `PHOTO_ENDPOINT`, `PHOTO_REGION`, `PHOTO_ACCESS_KEY_ID`, `PHOTO_SECRET_ACCESS_KEY` | the photo bucket. **The last two are secret.** Photos are off unless all five are set |
+| `SISWASPEC_PHOTO_LIMIT` | uploads per visitor, default `3/minute;20/day` |
+| `SISWASPEC_GLOBAL_PHOTO_LIMIT` | uploads, all visitors together, default `30/minute` |
+| `SISWASPEC_PHOTO_READ_LIMIT` | photo views per visitor, default `600/minute` (a campus shares one address) |
 
 `docs_url`, `redoc_url` and `openapi_url` are disabled — no schema surface for
 a prober to enumerate.
@@ -109,6 +115,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-04_submission_categories_8.sql` | Reviews in all 8 course categories: replaces any CHECK on `course_category` with one that matches `CourseCategory` in `models.py` |
 | `2026-12-12_post_reports.sql` | Adds `post_reports` for "Laporkan". The report endpoints answer 503 until it has been run |
 | `2026-12-13_admin.sql` | Adds the admin dashboard's tables (login lockout, used codes, action log). See "Admin dashboard" below |
+| `2026-12-24_review_photos.sql` | Adds the photo tables and three admin log actions. Photos stay off until it has run and the bucket is connected |
 
 ## Reported posts
 
@@ -190,6 +197,20 @@ The admin tests need `pip install pytest` and run as part of
 owner connection: DeepSeek balance, chats, shop taps. Until the advisor's
 `2026-12-13_admin_overview.sql` has run, its `advisor` and `clicks` panels are
 `null`; `moderation` still answers.
+
+## Photos on reviews
+
+One optional photo per review, shown only after the owner approves it.
+Setting it up: [`docs/review-photos-setup.md`](docs/review-photos-setup.md).
+
+- `photo_image.py` redraws every upload as two WebP copies (1,600px and 800px),
+  so location and other hidden data never reach the bucket.
+- `photo_store.py` is the private bucket. Viewers are redirected to a link that
+  lasts 10 minutes.
+- `photos.py` holds the rules. A photo is public only while it and its review
+  are both approved. Deleting hides it first, so a bucket failure can never
+  leave a removed photo on show; it stays in the waiting list for another try.
+- Uploads pause while 200 photos wait for approval.
 
 ## Tests
 

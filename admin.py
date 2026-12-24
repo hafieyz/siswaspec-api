@@ -26,11 +26,14 @@ from typing import Callable, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from limits import parse as parse_limit
+from psycopg.errors import UndefinedTable
 from pydantic import BaseModel, Field
 
 import admin_overview
 import admin_store
 import db
+import photo_store
+import photos
 from admin_auth import make_session, matching_step, recovery_hash, session_expiry, verify_password
 from request_ip import client_ip
 
@@ -274,6 +277,63 @@ def hide(request: Request, kind: str, post_id: str):
              dependencies=[Depends(require_admin), Depends(require_write)])
 def unhide(request: Request, kind: str, post_id: str):
     return set_status(request, 'unhide', kind, post_id)
+
+
+# ----------------------------------------------------------------- photos -----
+def require_photos():
+    if not photo_store.enabled():
+        raise HTTPException(status_code=503, detail='Photos not available')
+    try:
+        yield
+    except UndefinedTable:
+        raise HTTPException(status_code=503, detail='Photos not available')
+
+
+def photo_out(r: dict) -> dict:
+    names = photos.keys(r['file_key'])
+    return {'submissionId': r['submission_id'], 'author': r['name'], 'title': r['title'],
+            'text': r['review_text'], 'status': r['status'], 'reviewStatus': r['review_status'],
+            'createdAt': iso_dt(r['created_at']),
+            'cardUrl': photo_store.signed_url(names['card']),
+            'fullUrl': photo_store.signed_url(names['full'])}
+
+
+def log_photo(request: Request, action: str, ok: bool, submission_id: str, detail: str = '') -> None:
+    admin_store.log(action, ok, 'submission', submission_id[:POST_ID_MAX], detail=detail,
+                    ip_hash=ip_hash(request))
+
+
+@router.get('/photos', dependencies=[Depends(require_admin), Depends(require_photos)])
+def photo_lists():
+    waiting, approved = photos.for_owner()
+    return {'waiting': [photo_out(r) for r in waiting],
+            'approved': [photo_out(r) for r in approved]}
+
+
+@router.post('/photos/{submission_id}/approve',
+             dependencies=[Depends(require_admin), Depends(require_write), Depends(require_photos)])
+def approve_photo(request: Request, submission_id: str):
+    found = photos.approve(submission_id)
+    log_photo(request, 'photo-approve', found, submission_id, '' if found else 'not found')
+    if not found:
+        raise HTTPException(status_code=404, detail='Photo not found')
+    return {'status': 'approved'}
+
+
+@router.post('/photos/{submission_id}/delete',
+             dependencies=[Depends(require_admin), Depends(require_write), Depends(require_photos)])
+def delete_photo(request: Request, submission_id: str):
+    row = photos.start_delete(submission_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail='Photo not found')
+    action = 'photo-remove' if row['was_approved'] else 'photo-reject'
+    try:
+        photos.finish_delete(submission_id, row['file_key'])
+    except photo_store.StoreDown:
+        log_photo(request, action, False, submission_id, 'bucket not reachable')
+        raise HTTPException(status_code=503, detail='Photo hidden but not deleted yet')
+    log_photo(request, action, True, submission_id)
+    return {'status': 'deleted'}
 
 
 @router.get('/overview', dependencies=[Depends(require_admin)])

@@ -240,8 +240,8 @@ def listed_review(client, sid):
     return next((s for s in client.get('/api/submissions').json() if s['id'] == sid), None)
 
 
-def approve(sid):
-    run("update submission_photos set status = 'approved' where submission_id = %s", sid)
+def approve(sid):  # as the admin route does
+    run("update submission_photos set status = 'approved', approved_at = now() where submission_id = %s", sid)
 
 
 def test_review_reply_has_code_only_when_on(client, store, monkeypatch):
@@ -419,3 +419,118 @@ def test_cors_allows_code_header(client):
         'Origin': 'https://siswaspecs.com', 'Access-Control-Request-Method': 'POST',
         'Access-Control-Request-Headers': 'content-type,x-photo-code'})
     assert r.status_code == 200 and 'x-photo-code' in r.headers['access-control-allow-headers'].lower()
+
+
+# ------------------------------------------------------------------- admin ---
+@pytest.fixture
+def owner(client, env, store):
+    run('truncate admin_log')
+    run('update admin_state set failures = 0, locked_until = null, last_step = 0 where id = 1')
+    return signed_in(client, env)
+
+
+def with_photo(client, approved=False):
+    sid, code = post_review(client)
+    assert upload(client, sid, code).status_code == 201
+    if approved:
+        approve(sid)
+    return sid
+
+
+def act(client, sid, action, headers=H):
+    return client.post(f'/admin-api/photos/{sid}/{action}', headers=headers, json={})
+
+
+def lists(client):
+    r = client.get('/admin-api/photos')
+    assert r.status_code == 200
+    return {name: [p['submissionId'] for p in rows] for name, rows in r.json().items()}
+
+
+def last_log(client):
+    row = client.get('/admin-api/log').json()[0]
+    return row['action'], row['ok'], row['kind'], row['postId']
+
+
+def test_admin_photos_need_login_and_write_headers(client, env, store):
+    sid = with_photo(client)
+    assert client.get('/admin-api/photos').status_code == 401
+    assert act(client, sid, 'approve').status_code == 401
+    assert act(client, sid, 'delete').status_code == 401
+    run('update admin_state set last_step = 0 where id = 1')
+    signed_in(client, env)
+    for headers in ({}, {'X-Admin': '1'}, {'X-Admin': '1', 'Origin': 'https://evil.test'}):
+        assert act(client, sid, 'approve', headers).status_code == 403
+        assert act(client, sid, 'delete', headers).status_code == 403
+    assert len(store.files) == 2 and view(client, sid).status_code == 404
+
+
+def test_lists_and_order(owner, store):
+    a, b, c, d = (with_photo(owner) for _ in range(4))
+    for sid, age in ((a, 1), (b, 3), (c, 2), (d, 4)):
+        run('update submission_photos set created_at = now() - make_interval(hours => %s) '
+            'where submission_id = %s', age, sid)
+    run("update submission_photos set status = 'deleting' where submission_id = %s", c)
+    assert act(owner, d, 'approve').status_code == 200
+    e = with_photo(owner)
+    assert act(owner, e, 'approve').status_code == 200
+    run("update laptop_submissions set status = 'pending' where id = %s", b)
+    assert lists(owner) == {'waiting': [b, c, a], 'approved': [e, d]}
+    item = owner.get('/admin-api/photos').json()['waiting'][0]
+    assert item.pop('createdAt').endswith('Z')
+    assert item.pop('cardUrl').endswith('-card.webp?signed')
+    assert item.pop('fullUrl').endswith('-full.webp?signed')
+    assert item == {'submissionId': b, 'author': 'Aina', 'title': 'Acer Photo Test',
+                    'text': 'Bagus.', 'status': 'pending', 'reviewStatus': 'pending'}
+
+
+def test_approve_makes_public(owner, store):
+    sid = with_photo(owner)
+    r = act(owner, sid, 'approve')
+    assert (r.status_code, r.json()) == (200, {'status': 'approved'})
+    assert view(owner, sid).status_code == 302 and listed_review(owner, sid)['hasPhoto'] is True
+    assert last_log(owner) == ('photo-approve', True, 'submission', sid)
+    assert act(owner, sid, 'approve').status_code == 404
+
+
+def test_reject_deletes_for_good(owner, store):
+    sid = with_photo(owner)
+    r = act(owner, sid, 'delete')
+    assert (r.status_code, r.json()) == (200, {'status': 'deleted'})
+    assert store.files == {} and lists(owner) == {'waiting': [], 'approved': []}
+    assert last_log(owner) == ('photo-reject', True, 'submission', sid)
+    assert act(owner, sid, 'delete').status_code == 404
+
+
+def test_remove_keeps_review(owner, store):
+    sid = with_photo(owner, approved=True)
+    assert act(owner, sid, 'delete').status_code == 200
+    assert store.files == {} and view(owner, sid).status_code == 404
+    assert listed_review(owner, sid)['hasPhoto'] is False
+    assert last_log(owner) == ('photo-remove', True, 'submission', sid)
+
+
+def test_bucket_down_during_delete(owner, store):
+    sid = with_photo(owner, approved=True)
+    store.down = True
+    assert act(owner, sid, 'delete').status_code == 503
+    assert view(owner, sid).status_code == 404 and listed_review(owner, sid)['hasPhoto'] is False
+    assert lists(owner) == {'waiting': [sid], 'approved': []}
+    assert last_log(owner) == ('photo-remove', False, 'submission', sid)
+    assert act(owner, sid, 'approve').status_code == 404  # no way back to public
+    store.down = False
+    assert act(owner, sid, 'delete').status_code == 200 and store.files == {}
+
+
+def test_admin_photos_off_or_no_tables(owner, store, monkeypatch):
+    monkeypatch.setenv('PHOTO_BUCKET', '')
+    assert owner.get('/admin-api/photos').status_code == 503
+    assert act(owner, 'x', 'approve').status_code == act(owner, 'x', 'delete').status_code == 503
+    monkeypatch.setenv('PHOTO_BUCKET', 'photos-x1')
+    assert act(owner, 'x', 'approve').status_code == act(owner, 'x' * 500, 'delete').status_code == 404
+    run('alter table submission_photos rename to sp_away')
+    try:
+        assert owner.get('/admin-api/photos').status_code == 503
+        assert act(owner, 'x', 'delete').status_code == 503
+    finally:
+        run('alter table sp_away rename to submission_photos')
