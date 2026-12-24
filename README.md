@@ -74,12 +74,12 @@ a change to the hot read path.
 | `DATABASE_URL` | injected on Railway via service reference → `postgres.railway.internal` |
 | `SISWASPEC_DSN` | local override, e.g. the TCP proxy URL |
 | `SISWASPEC_ALLOWED_ORIGINS` | comma-separated; defaults to siswaspecs.com, www.siswaspecs.com and the old Netlify address |
-| `SISWASPEC_WRITE_LIMIT` | default `5/minute` |
-| `SISWASPEC_VOTE_LIMIT` | default `30/minute` |
+| `SISWASPEC_WRITE_LIMIT` | per visitor: reviews, questions and answers each, default `5/minute` |
+| `SISWASPEC_VOTE_LIMIT` | per visitor, all reviews together, default `30/minute` |
 | `SISWASPEC_READ_LIMIT` | per visitor, each `GET /api/...` route, default `120/minute` |
 | `SISWASPEC_GLOBAL_WRITE_LIMIT` | all visitors together, default `60/minute` |
 | `SISWASPEC_GLOBAL_VOTE_LIMIT` | all visitors together, default `120/minute` |
-| `SISWASPEC_REPORT_LIMIT` | per visitor, default `10/minute` |
+| `SISWASPEC_REPORT_LIMIT` | per visitor, all posts together, default `10/minute` |
 | `SISWASPEC_GLOBAL_REPORT_LIMIT` | all visitors together, default `60/minute` |
 | `SISWASPEC_IP_SALT` | long random string for hashing reporters. **Secret.** Without it a random salt is used until the next restart |
 | `PHOTO_BUCKET`, `PHOTO_ENDPOINT`, `PHOTO_REGION`, `PHOTO_ACCESS_KEY_ID`, `PHOTO_SECRET_ACCESS_KEY` | the photo bucket. **The last two are secret.** Photos are off unless all five are set |

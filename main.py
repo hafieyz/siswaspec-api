@@ -124,6 +124,10 @@ READ_LIMIT = os.environ.get('SISWASPEC_READ_LIMIT', '120/minute')
 # Order matters: slowapi checks the decorator nearest the function first and
 # stops at a refusal. Keep the per-visitor limit nearest, or one visitor's
 # refused requests use up everyone's allowance.
+#
+# Use shared_limit with a scope on any route with an id in its path, and for any
+# cap several routes share. Plain limit() counts each URL apart, so every post
+# would get an allowance of its own.
 GLOBAL_WRITE_LIMIT = os.environ.get('SISWASPEC_GLOBAL_WRITE_LIMIT', '60/minute')
 
 # Implemented as a second decorator on the SAME limiter with a constant key,
@@ -307,7 +311,7 @@ def get_course_requirements(request: Request):
 
 # ----------------------------------------------------------------- writes -----
 @app.post('/api/submissions', status_code=201)
-@limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
+@limiter.shared_limit(GLOBAL_WRITE_LIMIT, scope='write', key_func=GLOBAL_KEY)
 @limiter.limit(WRITE_LIMIT)
 def create_submission(request: Request, payload: SubmissionIn):
     if honeypot_tripped(payload):
@@ -365,8 +369,8 @@ async def save_photo(submission_id: str, code: str, data: bytes) -> None:
 
 
 @app.post('/api/submissions/{submission_id}/photo', status_code=201)
-@limiter.limit(GLOBAL_PHOTO_LIMIT, key_func=GLOBAL_PHOTO_KEY)
-@limiter.limit(PHOTO_LIMIT)  # nearest the function = checked first, so refusals cost others nothing
+@limiter.shared_limit(GLOBAL_PHOTO_LIMIT, scope='photo', key_func=GLOBAL_PHOTO_KEY)
+@limiter.shared_limit(PHOTO_LIMIT, scope='photo')  # nearest the function = checked first, so refusals cost others nothing
 async def upload_photo(request: Request, submission_id: str):
     if not photo_store.enabled():
         raise HTTPException(status_code=503, detail='photos not available')
@@ -390,7 +394,7 @@ async def upload_photo(request: Request, submission_id: str):
 
 
 @app.get('/api/submissions/{submission_id}/photo')
-@limiter.limit(PHOTO_READ_LIMIT)
+@limiter.shared_limit(PHOTO_READ_LIMIT, scope='photo-view')
 def get_photo(request: Request, submission_id: str, size: Literal['card', 'full'] = 'card'):
     url = photos.public_url(submission_id, size)
     if url is None:
@@ -401,7 +405,7 @@ def get_photo(request: Request, submission_id: str, size: Literal['card', 'full'
 
 
 @app.post('/api/qa/questions', status_code=201)
-@limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
+@limiter.shared_limit(GLOBAL_WRITE_LIMIT, scope='write', key_func=GLOBAL_KEY)
 @limiter.limit(WRITE_LIMIT)
 def create_question(request: Request, payload: QuestionIn):
     if honeypot_tripped(payload):
@@ -424,8 +428,8 @@ def create_question(request: Request, payload: QuestionIn):
 
 
 @app.post('/api/qa/{question_id}/answers', status_code=201)
-@limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
-@limiter.limit(WRITE_LIMIT)
+@limiter.shared_limit(GLOBAL_WRITE_LIMIT, scope='write', key_func=GLOBAL_KEY)
+@limiter.shared_limit(WRITE_LIMIT, scope='answer')
 def create_answer(request: Request, question_id: str, payload: AnswerIn):
     if honeypot_tripped(payload):
         log.info('honeypot tripped on /api/qa/answers')
@@ -453,8 +457,8 @@ def create_answer(request: Request, question_id: str, payload: AnswerIn):
 
 
 @app.post('/api/submissions/{submission_id}/helpful')
-@limiter.limit(GLOBAL_VOTE_LIMIT, key_func=GLOBAL_VOTE_KEY)
-@limiter.limit(VOTE_LIMIT)
+@limiter.shared_limit(GLOBAL_VOTE_LIMIT, scope='vote', key_func=GLOBAL_VOTE_KEY)
+@limiter.shared_limit(VOTE_LIMIT, scope='vote')
 def mark_helpful(request: Request, submission_id: str):
     ip = client_ip(request)
     repeat = already_voted_today(ip, submission_id)
@@ -512,21 +516,21 @@ def report_post(request: Request, kind: str, post_id: str) -> dict:
 
 
 @app.post('/api/submissions/{submission_id}/report')
-@limiter.limit(GLOBAL_REPORT_LIMIT, key_func=GLOBAL_REPORT_KEY)
-@limiter.limit(REPORT_LIMIT)
+@limiter.shared_limit(GLOBAL_REPORT_LIMIT, scope='report', key_func=GLOBAL_REPORT_KEY)
+@limiter.shared_limit(REPORT_LIMIT, scope='report')
 def report_submission(request: Request, submission_id: str):
     return report_post(request, 'submission', submission_id)
 
 
 @app.post('/api/qa/answers/{answer_id}/report')
-@limiter.limit(GLOBAL_REPORT_LIMIT, key_func=GLOBAL_REPORT_KEY)
-@limiter.limit(REPORT_LIMIT)
+@limiter.shared_limit(GLOBAL_REPORT_LIMIT, scope='report', key_func=GLOBAL_REPORT_KEY)
+@limiter.shared_limit(REPORT_LIMIT, scope='report')
 def report_answer(request: Request, answer_id: str):
     return report_post(request, 'answer', answer_id)
 
 
 @app.post('/api/qa/{question_id}/report')
-@limiter.limit(GLOBAL_REPORT_LIMIT, key_func=GLOBAL_REPORT_KEY)
-@limiter.limit(REPORT_LIMIT)
+@limiter.shared_limit(GLOBAL_REPORT_LIMIT, scope='report', key_func=GLOBAL_REPORT_KEY)
+@limiter.shared_limit(REPORT_LIMIT, scope='report')
 def report_question(request: Request, question_id: str):
     return report_post(request, 'question', question_id)

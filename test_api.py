@@ -564,6 +564,7 @@ try:
         ('/api/qa/answers/nope-not-real/report', None, 404),
         ('/api/qa/nope-not-real/report', None, 404),
     ):
+        main_one.limiter.reset()  # the write and report caps are shared between paths
         greedy, other = ([one_client.post(path, json=body, headers={'X-Forwarded-For': ip}).status_code
                           for _ in range(n)] for ip, n in (('192.0.2.20', 10), ('192.0.2.21', 1)))
         check(f'POST {path}: one visitor cannot block another',

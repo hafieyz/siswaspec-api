@@ -31,4 +31,4 @@ for m in migrations/*.sql; do
 done
 
 SISWASPEC_DSN="$DSN" python test_api.py
-SISWASPEC_DSN="$DSN" python -m pytest -q test_admin_auth.py test_admin.py test_admin_setup.py test_admin_overview.py test_fixes.py test_photos.py
+SISWASPEC_DSN="$DSN" python -m pytest -q test_admin_auth.py test_admin.py test_admin_setup.py test_admin_overview.py test_fixes.py test_photos.py test_rate_limits.py
