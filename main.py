@@ -121,6 +121,9 @@ READ_LIMIT = os.environ.get('SISWASPEC_READ_LIMIT', '120/minute')
 # Sized to be invisible to real traffic (a community site of this size will not
 # see 60 writes a minute across all visitors) while capping a determined
 # spammer's throughput even in the worst case.
+# Order matters: slowapi checks the decorator nearest the function first and
+# stops at a refusal. Keep the per-visitor limit nearest, or one visitor's
+# refused requests use up everyone's allowance.
 GLOBAL_WRITE_LIMIT = os.environ.get('SISWASPEC_GLOBAL_WRITE_LIMIT', '60/minute')
 
 # Implemented as a second decorator on the SAME limiter with a constant key,
@@ -304,8 +307,8 @@ def get_course_requirements(request: Request):
 
 # ----------------------------------------------------------------- writes -----
 @app.post('/api/submissions', status_code=201)
-@limiter.limit(WRITE_LIMIT)
 @limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
+@limiter.limit(WRITE_LIMIT)
 def create_submission(request: Request, payload: SubmissionIn):
     if honeypot_tripped(payload):
         log.info('honeypot tripped on /api/submissions')
@@ -398,8 +401,8 @@ def get_photo(request: Request, submission_id: str, size: Literal['card', 'full'
 
 
 @app.post('/api/qa/questions', status_code=201)
-@limiter.limit(WRITE_LIMIT)
 @limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
+@limiter.limit(WRITE_LIMIT)
 def create_question(request: Request, payload: QuestionIn):
     if honeypot_tripped(payload):
         log.info('honeypot tripped on /api/qa/questions')
@@ -421,8 +424,8 @@ def create_question(request: Request, payload: QuestionIn):
 
 
 @app.post('/api/qa/{question_id}/answers', status_code=201)
-@limiter.limit(WRITE_LIMIT)
 @limiter.limit(GLOBAL_WRITE_LIMIT, key_func=GLOBAL_KEY)
+@limiter.limit(WRITE_LIMIT)
 def create_answer(request: Request, question_id: str, payload: AnswerIn):
     if honeypot_tripped(payload):
         log.info('honeypot tripped on /api/qa/answers')
@@ -450,8 +453,8 @@ def create_answer(request: Request, question_id: str, payload: AnswerIn):
 
 
 @app.post('/api/submissions/{submission_id}/helpful')
-@limiter.limit(VOTE_LIMIT)
 @limiter.limit(GLOBAL_VOTE_LIMIT, key_func=GLOBAL_VOTE_KEY)
+@limiter.limit(VOTE_LIMIT)
 def mark_helpful(request: Request, submission_id: str):
     ip = client_ip(request)
     repeat = already_voted_today(ip, submission_id)
@@ -509,21 +512,21 @@ def report_post(request: Request, kind: str, post_id: str) -> dict:
 
 
 @app.post('/api/submissions/{submission_id}/report')
-@limiter.limit(REPORT_LIMIT)
 @limiter.limit(GLOBAL_REPORT_LIMIT, key_func=GLOBAL_REPORT_KEY)
+@limiter.limit(REPORT_LIMIT)
 def report_submission(request: Request, submission_id: str):
     return report_post(request, 'submission', submission_id)
 
 
 @app.post('/api/qa/answers/{answer_id}/report')
-@limiter.limit(REPORT_LIMIT)
 @limiter.limit(GLOBAL_REPORT_LIMIT, key_func=GLOBAL_REPORT_KEY)
+@limiter.limit(REPORT_LIMIT)
 def report_answer(request: Request, answer_id: str):
     return report_post(request, 'answer', answer_id)
 
 
 @app.post('/api/qa/{question_id}/report')
-@limiter.limit(REPORT_LIMIT)
 @limiter.limit(GLOBAL_REPORT_LIMIT, key_func=GLOBAL_REPORT_KEY)
+@limiter.limit(REPORT_LIMIT)
 def report_question(request: Request, question_id: str):
     return report_post(request, 'question', question_id)

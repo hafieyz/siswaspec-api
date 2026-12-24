@@ -543,6 +543,35 @@ try:
     check('/health is not rate limited (Railway health check)', hl == [200] * 5, f'statuses={hl}')
     os.environ['SISWASPEC_READ_LIMIT'] = '1000/minute'
 
+    # ------------------------- one visitor cannot spend everyone's allowance
+    # Requests refused by the per-visitor limit must not count towards the
+    # global one, or a single visitor could block writes for every student.
+    for kind in ('WRITE', 'VOTE', 'REPORT'):
+        os.environ[f'SISWASPEC_{kind}_LIMIT'] = '2/minute'
+        os.environ[f'SISWASPEC_GLOBAL_{kind}_LIMIT'] = '4/minute'
+    sys.modules.pop('main', None)
+    import main as main_one  # noqa: E402
+    one_client = TestClient(main_one.app)
+    # The honeypot answers 201 and unknown ids 404, so nothing is saved.
+    for path, body, ok in (
+        ('/api/submissions', {**VALID_SUB, 'website': 'bot'}, 201),
+        ('/api/qa/questions', {'questionTitle': 'T', 'questionBody': 'B', 'askedBy': 'A',
+                               'website': 'bot'}, 201),
+        ('/api/qa/nope-not-real/answers', {'answerBody': 'B', 'answeredBy': 'A',
+                                           'website': 'bot'}, 201),
+        ('/api/submissions/nope-not-real/helpful', None, 404),
+        ('/api/submissions/nope-not-real/report', None, 404),
+        ('/api/qa/answers/nope-not-real/report', None, 404),
+        ('/api/qa/nope-not-real/report', None, 404),
+    ):
+        greedy, other = ([one_client.post(path, json=body, headers={'X-Forwarded-For': ip}).status_code
+                          for _ in range(n)] for ip, n in (('192.0.2.20', 10), ('192.0.2.21', 1)))
+        check(f'POST {path}: one visitor cannot block another',
+              greedy == [ok] * 2 + [429] * 8 and other == [ok], f'greedy={greedy} other={other}')
+    for kind in ('WRITE', 'VOTE', 'REPORT'):
+        for name in (f'SISWASPEC_{kind}_LIMIT', f'SISWASPEC_GLOBAL_{kind}_LIMIT'):
+            os.environ[name] = '1000/minute'
+
 finally:
     cleanup(created)
     print(f'\ncleaned up: {sum(len(v) for v in created.values())} rows')
