@@ -18,6 +18,8 @@ from datetime import date, datetime, timedelta, timezone
 
 import psycopg
 
+import rakan_partners
+
 log = logging.getLogger('admin_overview')
 
 MYT = timezone(timedelta(hours=8))  # Malaysia has no daylight saving
@@ -195,6 +197,10 @@ def _universities(conn, now: datetime, first: date, today: date) -> list[dict]:
     return [{'name': r['name'], 'count': r['count']} for r in rows]
 
 
+def _rakan(conn, now: datetime, first: date, today: date) -> dict:
+    return rakan_partners.reminders(conn)
+
+
 def overview(conn, now: datetime) -> dict:
     """Every panel for the Overview; a panel whose query fails is None."""
     today = now.astimezone(MYT).date()
@@ -206,4 +212,5 @@ def overview(conn, now: datetime) -> dict:
         'shopTaps': _panel(conn, 'shopTaps', _shop_taps, now, first, today),
         'moderation': _panel(conn, 'moderation', _moderation, now, first, today),
         'universities': _panel(conn, 'universities', _universities, now, first, today),
+        'rakan': _panel(conn, 'rakan', _rakan, now, first, today),
     }

@@ -1,0 +1,218 @@
+"""Rakan (partner shops): the rules that need no database.
+
+Design: site repo, docs/superpowers/specs/2026-12-24-rakan-accounts-design.md
+and 2026-12-24-rakan-shops-design.md. Text is stored as typed, tidied; the
+page shows it as text, never as HTML.
+"""
+import calendar
+import json
+import math
+import re
+import unicodedata
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Literal, Optional
+
+from pydantic import (AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field,
+                      model_validator)
+
+MYT = timezone(timedelta(hours=8))  # Malaysia has no daylight saving
+NEAR_KM = 10
+MOST_PER_CAMPUS = 5
+FREE_MONTHS = 3
+EXTRA_DAYS = 7           # a card stays this long after its end date
+PRICES_CHECK_MONTHS = 3  # the owner is reminded
+PRICES_HIDE_MONTHS = 4   # students see "Tanya kedai"
+
+SERVICES = ('windows', 'ssd', 'ram', 'battery', 'screen', 'keyboard', 'cleaning', 'data',
+            'used-check', 'software')
+ServiceKey = Literal[SERVICES]
+PhotoLabel = Literal['front', 'counter', 'service', 'laptops', 'parts', 'other']
+SHOP_ID = r'^[a-z0-9][a-z0-9-]{1,59}$'
+
+# A copy of the site's data/campuses.json. Update both together.
+CAMPUSES = json.loads((Path(__file__).parent / 'campuses.json').read_text())['campuses']
+
+
+# -------------------------------------------------------------------- text ---
+def line(v: str) -> str:
+    """One tidy line: no control, direction or invisible characters."""
+    kept = ''.join(' ' if ch.isspace() else ch for ch in v
+                   if ch.isspace() or not unicodedata.category(ch).startswith('C'))
+    return ' '.join(kept.split())
+
+
+def mobile(v: str) -> str:
+    """A Malaysian number as digits from 60, whichever way it was typed."""
+    digits = re.sub(r'[\s()+.-]', '', v)
+    if digits.startswith('0'):
+        digits = '6' + digits
+    if not re.fullmatch(r'60(1\d{8,9}|[3-9]\d{7,8})', digits, re.ASCII):
+        raise ValueError('not a Malaysian phone number')
+    return digits
+
+
+def ssm_key(v: str) -> str:
+    """For comparing registration numbers: letters and digits only."""
+    return re.sub(r'[^A-Z0-9]', '', v.upper())
+
+
+def _ssm(v: str) -> str:
+    if len(re.findall(r'[0-9]', v)) < 5:
+        raise ValueError('not a registration number')
+    return v
+
+
+_RULE = re.compile(r'(?:Mo|Tu|We|Th|Fr|Sa|Su|PH)(?:[-,](?:Mo|Tu|We|Th|Fr|Sa|Su|PH))* '
+                   r'(?:off|([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d))', re.ASCII)
+
+
+def _hours(v: str) -> str:
+    """The same form the site's shop-info.js reads: "Mo-Sa 10:00-19:00; Su off"."""
+    opens = False
+    for piece in v.split('; '):
+        m = _RULE.fullmatch(piece)
+        if not m:
+            raise ValueError('not readable opening hours')
+        if m[1]:
+            opens = True
+            if (m[3], m[4]) <= (m[1], m[2]):
+                raise ValueError('closes before it opens')
+    if not opens:
+        raise ValueError('never open')
+    return v
+
+
+def tidy(v):
+    return line(v) if isinstance(v, str) else v
+
+
+def text(most: int):
+    return Annotated[str, BeforeValidator(tidy), Field(min_length=1, max_length=most)]
+
+
+Mobile = Annotated[str, Field(max_length=30), AfterValidator(mobile)]
+Ssm = Annotated[str, BeforeValidator(tidy), Field(max_length=40), AfterValidator(_ssm)]
+Lat = Annotated[float, Field(ge=0.8, le=7.5)]     # Malaysia
+Lon = Annotated[float, Field(ge=99.5, le=119.5)]
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+
+# ------------------------------------------------------------------- input ---
+class ApplicationIn(BaseModel):
+    website: str = Field('', max_length=200)  # honeypot: people never see it
+
+    shopName: text(80)
+    address: text(300)  # an address or a Google Maps link
+    area: text(80)
+    contactName: text(80)
+    whatsapp: Mobile
+    ssm: Ssm
+    services: list[ServiceKey] = Field(min_length=1, max_length=len(SERVICES))
+    agreeRules: Literal[True]
+    agreeStore: Literal[True]
+
+    @model_validator(mode='after')
+    def once_each(self):
+        if len(set(self.services)) != len(self.services):
+            raise ValueError('a service is repeated')
+        return self
+
+
+class Service(Strict):
+    key: ServiceKey
+    priceRm: Optional[int] = Field(None, ge=1, le=9999)  # None: "Ikut sebut harga"
+
+
+class Offer(Strict):
+    ms: text(80)
+    en: Optional[text(80)] = None
+    code: str = Field(pattern=r'^[A-Z0-9]{3,12}$')
+
+
+class Photo(Strict):
+    id: str = Field(pattern=r'^[0-9a-f]{32}$')
+    label: PhotoLabel
+
+
+def not_future(v: date) -> date:
+    if v > today():
+        raise ValueError('is in the future')
+    return v
+
+
+class Content(Strict):
+    """Everything on a partner's card. A draft may be unfinished."""
+    name: Optional[text(80)] = None
+    place: Optional[text(80)] = None
+    hours: Optional[Annotated[str, Field(max_length=200), AfterValidator(_hours)]] = None
+    phone: Optional[Mobile] = None
+    whatsapp: Optional[Mobile] = None
+    services: list[Service] = Field([], max_length=6)
+    pricesOn: Optional[Annotated[date, AfterValidator(not_future)]] = None
+    offer: Optional[Offer] = None
+    photos: list[Photo] = Field([], max_length=5)  # the first is the cover
+
+    @model_validator(mode='after')
+    def once_each(self):
+        for names in ([s.key for s in self.services], [p.id for p in self.photos]):
+            if len(set(names)) != len(names):
+                raise ValueError('something is listed twice')
+        return self
+
+
+def missing(c: Content) -> list[str]:
+    """What a card still needs before it can be published. The offer, phone and
+    photos are optional: the card simply leaves them out."""
+    out = [k for k in ('name', 'place', 'hours', 'whatsapp', 'services') if not getattr(c, k)]
+    if c.pricesOn is None and any(s.priceRm is not None for s in c.services):
+        out.append('pricesOn')
+    return out
+
+
+# --------------------------------------------------------- dates and places ---
+def today() -> date:
+    return datetime.now(MYT).date()
+
+
+def add_months(d: date, n: int) -> date:
+    years, month = divmod(d.month - 1 + n, 12)
+    year, month = d.year + years, month + 1
+    return date(year, month, min(d.day, calendar.monthrange(year, month)[1]))
+
+
+def km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    a, b = math.radians(lat1), math.radians(lat2)
+    h = (math.sin((b - a) / 2) ** 2
+         + math.cos(a) * math.cos(b) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+    return 12742 * math.asin(math.sqrt(h))
+
+
+def campuses_near(lat: float, lon: float) -> list[dict]:
+    return [c for c in CAMPUSES if km(lat, lon, c['lat'], c['lon']) <= NEAR_KM]
+
+
+# ------------------------------------------------------------- what is live ---
+def is_live(row: dict, day: date) -> bool:
+    return (row['status'] == 'published' and row['live'] is not None
+            and row['ends_on'] is not None
+            and day <= row['ends_on'] + timedelta(days=EXTRA_DAYS))
+
+
+def public_card(row: dict, day: date) -> dict:
+    """What students get: named fields only, so a new private column can never
+    slip out."""
+    live = row['live']
+    on = date.fromisoformat(live['pricesOn']) if live['pricesOn'] else None
+    old = on is not None and day > add_months(on, PRICES_HIDE_MONTHS)
+    return {
+        'id': row['id'], 'shopId': row['shop_id'], 'lat': row['lat'], 'lon': row['lon'],
+        **{k: live[k] for k in ('name', 'place', 'hours', 'phone', 'whatsapp', 'offer', 'photos')},
+        'services': [{'key': s['key'], 'priceRm': None if old else s['priceRm']}
+                     for s in live['services']],
+        'pricesOn': None if old else live['pricesOn'],
+        'askPrice': old,
+    }

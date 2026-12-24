@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Path, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Path, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -34,10 +34,14 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 import admin
+import admin_rakan
 import db
 import photo_image
 import photo_store
 import photos
+import rakan_applications
+import rakan_partners
+import rakan_rules
 import shop_taps
 from models import (AnswerIn, CourseRequirementOut, QuestionIn, QuestionOut,
                     SubmissionIn, SubmissionOut, TipOut)
@@ -84,6 +88,7 @@ app.add_middleware(
     max_age=600,
 )
 app.include_router(admin.router)
+app.include_router(admin_rakan.router)
 
 
 @app.middleware('http')
@@ -181,6 +186,12 @@ REPORT_HIDE_AT = 3
 TAP_LIMIT = os.environ.get('SISWASPEC_TAP_LIMIT', '30/minute')
 GLOBAL_TAP_LIMIT = os.environ.get('SISWASPEC_GLOBAL_TAP_LIMIT', '300/minute')
 GLOBAL_TAP_KEY = lambda request: 'global-tap'  # noqa: E731 - intentional constant key
+
+# Applications to become a partner shop (rakan_applications.py). A shop sends
+# one; a few more leaves room for a mistake.
+APPLY_LIMIT = os.environ.get('SISWASPEC_APPLY_LIMIT', '3/minute;10/day')
+GLOBAL_APPLY_LIMIT = os.environ.get('SISWASPEC_GLOBAL_APPLY_LIMIT', '20/minute')
+GLOBAL_APPLY_KEY = lambda request: 'global-apply'  # noqa: E731 - intentional constant key
 IP_SALT = os.environ.get('SISWASPEC_IP_SALT') or secrets.token_hex(16)
 if not os.environ.get('SISWASPEC_IP_SALT'):
     log.warning('SISWASPEC_IP_SALT not set: report hashes use a random salt until restart')
@@ -363,14 +374,13 @@ async def read_capped(request: Request, limit: int) -> bytes:
     return bytes(body)
 
 
-async def save_photo(submission_id: str, code: str, data: bytes) -> None:
+async def on_photo_thread(work, *args):
     global photos_in_hand
     if photos_in_hand >= PHOTO_QUEUE_MAX:
         raise HTTPException(status_code=503, detail='photos are busy')
     photos_in_hand += 1
     try:
-        await asyncio.get_running_loop().run_in_executor(
-            photo_threads, photos.save, submission_id, code, data)
+        return await asyncio.get_running_loop().run_in_executor(photo_threads, work, *args)
     finally:
         photos_in_hand -= 1
 
@@ -384,7 +394,8 @@ async def upload_photo(request: Request, submission_id: str):
     code = request.headers.get('x-photo-code', '')
     try:
         await run_in_threadpool(photos.check, submission_id, code)
-        await save_photo(submission_id, code, await read_capped(request, photo_image.MAX_BYTES))
+        await on_photo_thread(photos.save, submission_id, code,
+                              await read_capped(request, photo_image.MAX_BYTES))
     except photos.BadCode:
         raise HTTPException(status_code=403, detail='upload code not valid')
     except photos.Paused:
@@ -550,10 +561,76 @@ def report_question(request: Request, question_id: str):
 @limiter.shared_limit(TAP_LIMIT, scope='tap')
 def tap_shop(request: Request,
              shop_id: Annotated[str, Path(pattern=r'^[a-z0-9][a-z0-9-]{1,59}$')],
-             kind: Literal['directions', 'phone']):
+             kind: Literal['directions', 'phone', 'whatsapp', 'open', 'code']):
     # Always 204, also when a cap left the tap out: the page ignores the reply.
+    if kind not in ('directions', 'phone'):  # only a partner's card has these
+        try:
+            if not rakan_partners.is_live_tap_id(shop_id):
+                return
+        except psycopg.errors.UndefinedTable:
+            return
     try:
         shop_taps.record(shop_id, kind, client_ip(request))
     except psycopg.errors.UndefinedTable:
         log.error('shop taps: table missing; run migrations/2026-12-24_shop_taps.sql')
         raise HTTPException(status_code=503, detail='shop taps not available yet')
+
+
+# ---------------------------------------------------- partner shops (Rakan) ---
+def rakan_off() -> HTTPException:
+    log.error('rakan: tables missing; run migrations/2026-12-25_rakan_partners.sql')
+    return HTTPException(status_code=503, detail='partners not available yet')
+
+
+@app.post('/api/partner-applications', status_code=201)
+@limiter.shared_limit(GLOBAL_APPLY_LIMIT, scope='apply', key_func=GLOBAL_APPLY_KEY)
+@limiter.limit(APPLY_LIMIT)
+def apply_as_partner(request: Request, payload: rakan_rules.ApplicationIn):
+    if not honeypot_tripped(payload):
+        try:
+            rakan_applications.add(payload)
+        except rakan_applications.Paused:
+            raise HTTPException(status_code=503, detail='applications are paused')
+        except psycopg.errors.UndefinedTable:
+            raise rakan_off()
+    return {'accepted': True}
+
+
+@app.get('/api/partners')
+@limiter.limit(READ_LIMIT)
+def get_partners(request: Request, background: BackgroundTasks):
+    try:
+        out = rakan_partners.cards()
+    except psycopg.errors.UndefinedTable:
+        raise rakan_off()
+    if rakan_partners.housekeeping_due():
+        background.add_task(rakan_partners.housekeeping)
+    return out
+
+
+@app.get('/api/partners/{partner_id}/photo/{photo_id}')
+@limiter.shared_limit(PHOTO_READ_LIMIT, scope='photo-view')
+def get_partner_photo(request: Request, partner_id: str, photo_id: str,
+                      size: Literal['card', 'full'] = 'card'):
+    try:
+        url = rakan_partners.photo_url(partner_id, photo_id, size)
+    except psycopg.errors.UndefinedTable:
+        raise rakan_off()
+    if url is None:
+        raise HTTPException(status_code=404, detail='photo not found')
+    return RedirectResponse(url, status_code=302,
+                            headers={'Cache-Control': 'private, max-age=300'})
+
+
+@app.post('/admin-api/partners/{partner_id}/photos', status_code=201,
+          dependencies=admin_rakan.WRITE)
+async def upload_partner_photo(request: Request, partner_id: str, label: rakan_rules.PhotoLabel):
+    if not photo_store.enabled():
+        raise HTTPException(status_code=503, detail='photos not available')
+    data = await read_capped(request, photo_image.MAX_BYTES)
+    try:
+        photo_id, rev = await on_photo_thread(rakan_partners.add_photo, partner_id, label, data)
+    except photo_image.BadPhoto:
+        raise HTTPException(status_code=422, detail='not a readable photo')
+    await run_in_threadpool(admin_rakan.note, request, 'partner-photo', 'partner', partner_id)
+    return {'id': photo_id, 'rev': rev}
