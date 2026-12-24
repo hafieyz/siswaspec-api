@@ -22,10 +22,10 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Annotated, Literal
 
 import psycopg
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Path, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -38,6 +38,7 @@ import db
 import photo_image
 import photo_store
 import photos
+import shop_taps
 from models import (AnswerIn, CourseRequirementOut, QuestionIn, QuestionOut,
                     SubmissionIn, SubmissionOut, TipOut)
 from request_ip import client_ip
@@ -170,6 +171,12 @@ REPORT_LIMIT = os.environ.get('SISWASPEC_REPORT_LIMIT', '10/minute')
 GLOBAL_REPORT_LIMIT = os.environ.get('SISWASPEC_GLOBAL_REPORT_LIMIT', '60/minute')
 GLOBAL_REPORT_KEY = lambda request: 'global-report'  # noqa: E731 - intentional constant key
 REPORT_HIDE_AT = 3
+
+# Taps on the nearby shops' buttons (shop_taps.py). Their own allowance, so a
+# flood of taps can never stop a review from being posted.
+TAP_LIMIT = os.environ.get('SISWASPEC_TAP_LIMIT', '30/minute')
+GLOBAL_TAP_LIMIT = os.environ.get('SISWASPEC_GLOBAL_TAP_LIMIT', '300/minute')
+GLOBAL_TAP_KEY = lambda request: 'global-tap'  # noqa: E731 - intentional constant key
 IP_SALT = os.environ.get('SISWASPEC_IP_SALT') or secrets.token_hex(16)
 if not os.environ.get('SISWASPEC_IP_SALT'):
     log.warning('SISWASPEC_IP_SALT not set: report hashes use a random salt until restart')
@@ -530,3 +537,19 @@ def report_answer(request: Request, answer_id: str):
 @limiter.limit(REPORT_LIMIT)
 def report_question(request: Request, question_id: str):
     return report_post(request, 'question', question_id)
+
+
+@app.post('/api/shops/{shop_id}/tap/{kind}', status_code=204)
+# shared_limit: plain limit() counts each URL apart, so every shop would get its
+# own allowance.
+@limiter.shared_limit(GLOBAL_TAP_LIMIT, scope='tap', key_func=GLOBAL_TAP_KEY)
+@limiter.shared_limit(TAP_LIMIT, scope='tap')
+def tap_shop(request: Request,
+             shop_id: Annotated[str, Path(pattern=r'^[a-z0-9][a-z0-9-]{1,59}$')],
+             kind: Literal['directions', 'phone']):
+    # Always 204, also when a cap left the tap out: the page ignores the reply.
+    try:
+        shop_taps.record(shop_id, kind, client_ip(request))
+    except psycopg.errors.UndefinedTable:
+        log.error('shop taps: table missing; run migrations/2026-12-24_shop_taps.sql')
+        raise HTTPException(status_code=503, detail='shop taps not available yet')
