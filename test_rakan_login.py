@@ -633,3 +633,15 @@ def test_before_the_migration(owner, client):
     assert owner('/requests').json() == []
 
 
+
+
+def test_a_migration_while_the_api_runs(owner, client):
+    """Columns added under open connections must not break the next answers."""
+    make(owner)
+    for _ in range(40):  # enough for the driver to keep a plan on every connection
+        cards(client)
+    run('alter table partners add column zz_test text')
+    try:
+        assert all(client.get('/api/partners').status_code == 200 for _ in range(10))
+    finally:
+        run('alter table partners drop column zz_test')

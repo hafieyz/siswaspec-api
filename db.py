@@ -33,7 +33,10 @@ def pool() -> ConnectionPool:
             min_size=1,
             max_size=5,          # Railway hobby Postgres has a modest cap
             timeout=10,
-            kwargs={'row_factory': dict_row},
+            # No prepared statements: their plans break ("cached plan must not
+            # change result type") when a migration adds a column to a table
+            # the running API reads with select *.
+            kwargs={'row_factory': dict_row, 'prepare_threshold': None},
             open=True,
         )
     return _pool
