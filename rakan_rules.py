@@ -144,15 +144,13 @@ def not_future(v: date) -> date:
     return v
 
 
-class Content(Strict):
-    """Everything on a partner's card. A draft may be unfinished."""
+Hours = Annotated[str, Field(max_length=200), AfterValidator(_hours)]
+
+
+class ShopPart(Strict):
+    """The part of the card a shop writes itself and the owner checks."""
     name: Optional[text(80)] = None
-    place: Optional[text(80)] = None
-    hours: Optional[Annotated[str, Field(max_length=200), AfterValidator(_hours)]] = None
-    phone: Optional[Mobile] = None
-    whatsapp: Optional[Mobile] = None
     services: list[Service] = Field([], max_length=6)
-    pricesOn: Optional[Annotated[date, AfterValidator(not_future)]] = None
     offer: Optional[Offer] = None
     photos: list[Photo] = Field([], max_length=5)  # the first is the cover
 
@@ -162,6 +160,15 @@ class Content(Strict):
             if len(set(names)) != len(names):
                 raise ValueError('something is listed twice')
         return self
+
+
+class Content(ShopPart):
+    """Everything on a partner's card. A draft may be unfinished."""
+    place: Optional[text(80)] = None
+    hours: Optional[Hours] = None
+    phone: Optional[Mobile] = None
+    whatsapp: Optional[Mobile] = None
+    pricesOn: Optional[Annotated[date, AfterValidator(not_future)]] = None
 
 
 def missing(c: Content) -> list[str]:
@@ -174,8 +181,12 @@ def missing(c: Content) -> list[str]:
 
 
 # --------------------------------------------------------- dates and places ---
+def now() -> datetime:
+    return datetime.now(MYT)
+
+
 def today() -> date:
-    return datetime.now(MYT).date()
+    return now().date()
 
 
 def add_months(d: date, n: int) -> date:
@@ -202,6 +213,16 @@ def is_live(row: dict, day: date) -> bool:
             and day <= row['ends_on'] + timedelta(days=EXTRA_DAYS))
 
 
+def closed_until(row: dict, day: date) -> date | None:
+    """The last day of a closing that covers today. Nothing has to clear it:
+    the next day it simply no longer counts. .get(): the columns may not exist
+    until the part B migration has run."""
+    first, last = row.get('closed_from'), row.get('closed_to')
+    if first and first <= day <= last:
+        return last
+    return day if row.get('closed_day') == day else None
+
+
 def public_card(row: dict, day: date) -> dict:
     """What students get: named fields only, so a new private column can never
     slip out."""
@@ -215,4 +236,5 @@ def public_card(row: dict, day: date) -> dict:
                      for s in live['services']],
         'pricesOn': None if old else live['pricesOn'],
         'askPrice': old,
+        'closedUntil': closed_until(row, day),
     }

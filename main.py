@@ -39,9 +39,11 @@ import db
 import photo_image
 import photo_store
 import photos
+import rakan_api
 import rakan_applications
 import rakan_partners
 import rakan_rules
+import rakan_shop
 import shop_taps
 from models import (AnswerIn, CourseRequirementOut, QuestionIn, QuestionOut,
                     SubmissionIn, SubmissionOut, TipOut)
@@ -89,14 +91,15 @@ app.add_middleware(
 )
 app.include_router(admin.router)
 app.include_router(admin_rakan.router)
+app.include_router(rakan_api.router)
 
 
 @app.middleware('http')
 async def admin_no_store(request, call_next):
-    # Every /admin-api response (errors and 204s included) is private: a CDN or
-    # proxy in front must never cache a signed-in answer. Public /api is untouched.
+    # Every /admin-api and /rakan-api response (errors and 204s included) is
+    # private: a CDN or proxy in front must never cache a signed-in answer. Public /api is untouched.
     response = await call_next(request)
-    if request.url.path.startswith('/admin-api'):
+    if request.url.path.startswith(('/admin-api', '/rakan-api')):
         response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -622,15 +625,26 @@ def get_partner_photo(request: Request, partner_id: str, photo_id: str,
                             headers={'Cache-Control': 'private, max-age=300'})
 
 
-@app.post('/admin-api/partners/{partner_id}/photos', status_code=201,
-          dependencies=admin_rakan.WRITE)
-async def upload_partner_photo(request: Request, partner_id: str, label: rakan_rules.PhotoLabel):
+async def keep_card_photo(request: Request, add, partner_id: str, label: str) -> dict:
     if not photo_store.enabled():
         raise HTTPException(status_code=503, detail='photos not available')
     data = await read_capped(request, photo_image.MAX_BYTES)
     try:
-        photo_id, rev = await on_photo_thread(rakan_partners.add_photo, partner_id, label, data)
+        photo_id, rev = await on_photo_thread(add, partner_id, label, data)
     except photo_image.BadPhoto:
         raise HTTPException(status_code=422, detail='not a readable photo')
-    await run_in_threadpool(admin_rakan.note, request, 'partner-photo', 'partner', partner_id)
     return {'id': photo_id, 'rev': rev}
+
+
+@app.post('/admin-api/partners/{partner_id}/photos', status_code=201,
+          dependencies=admin_rakan.WRITE)
+async def upload_partner_photo(request: Request, partner_id: str, label: rakan_rules.PhotoLabel):
+    out = await keep_card_photo(request, rakan_partners.add_photo, partner_id, label)
+    await run_in_threadpool(admin_rakan.note, request, 'partner-photo', 'partner', partner_id)
+    return out
+
+
+@app.post('/rakan-api/photos', status_code=201, dependencies=rakan_api.PHOTO)
+async def upload_own_photo(request: Request, row: rakan_api.Shop, label: rakan_rules.PhotoLabel):
+    rakan_shop.check_open(row)  # before the photo is read
+    return await keep_card_photo(request, rakan_shop.add_photo, row['id'], label)
