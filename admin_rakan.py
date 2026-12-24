@@ -1,0 +1,249 @@
+"""The owner's Rakan routes under /admin-api: applications and partners.
+
+Uses admin.py's session, write header and log. The photo upload is in main.py,
+beside the other upload, because it shares its reader and its threads.
+"""
+from datetime import date, timedelta
+from typing import Annotated, Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from psycopg.errors import UndefinedTable
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, model_validator
+
+import admin_store
+import photo_store
+import rakan_applications as applications
+import rakan_partners as partners
+import rakan_rules as rules
+from admin import ip_hash, iso_dt, require_admin, require_configured, require_write
+
+LONGEST_TERM = timedelta(days=750)  # a slip of the finger, not a real date
+
+
+def rakan_errors():
+    """Turn the Rakan errors into answers the admin page can act on."""
+    try:
+        yield
+    except partners.NotFound:
+        raise HTTPException(status_code=404, detail='not found')
+    except partners.Stale:
+        raise HTTPException(status_code=409, detail='stale')
+    except partners.Full:
+        raise HTTPException(status_code=409, detail='full')
+    except partners.Taken:
+        raise HTTPException(status_code=409, detail='listing taken')
+    except partners.DatePassed:
+        raise HTTPException(status_code=409, detail='end date passed')
+    except partners.NotEnded:
+        raise HTTPException(status_code=409, detail='end it first')
+    except partners.TooMany:
+        raise HTTPException(status_code=409, detail='too many photos')
+    except partners.UnknownPhoto:
+        raise HTTPException(status_code=422, detail='unknown photo')
+    except partners.NotReady as exc:
+        raise HTTPException(status_code=422, detail={'missing': exc.missing})
+    except photo_store.StoreDown:
+        raise HTTPException(status_code=503, detail='photos not available')
+    except UndefinedTable:
+        raise HTTPException(status_code=503, detail='Rakan not available')
+
+
+# In this order, so nobody without a session learns anything else.
+READ = [Depends(require_configured), Depends(require_admin), Depends(rakan_errors)]
+WRITE = [Depends(require_configured), Depends(require_admin), Depends(require_write),
+         Depends(rakan_errors)]
+router = APIRouter(prefix='/admin-api')
+
+
+def note(request: Request, action: str, kind: str, item: str, detail: str = '') -> None:
+    admin_store.log(action, True, kind, item[:64], detail=detail, ip_hash=ip_hash(request))
+
+
+# ------------------------------------------------------------- applications ---
+class StatusIn(BaseModel):
+    status: Literal['new', 'info', 'waitlist', 'rejected']
+    reason: Optional[Literal['area', 'ssm', 'address', 'details']] = None
+
+    @model_validator(mode='after')
+    def reason_only_when_rejected(self):
+        if (self.status == 'rejected') != (self.reason is not None):
+            raise ValueError('a rejection needs a reason, nothing else has one')
+        return self
+
+
+class ApproveIn(BaseModel):
+    ssmChecked: Literal[True]
+    addressChecked: Literal[True]
+    shopId: Optional[str] = Field(None, pattern=rules.SHOP_ID)
+    lat: rules.Lat
+    lon: rules.Lon
+
+
+def application_out(a: dict) -> dict:
+    return {'id': a['id'], 'shopName': a['shop_name'], 'address': a['address'], 'area': a['area'],
+            'contactName': a['contact_name'], 'contactPhone': a['contact_phone'], 'ssm': a['ssm'],
+            'services': a['services'], 'status': a['status'], 'reason': a['reason'],
+            'repeat': a['repeat'], 'createdAt': iso_dt(a['created_at'])}
+
+
+@router.get('/applications', dependencies=READ)
+def list_applications():
+    rows = applications.for_owner()
+    return {'waiting': [application_out(a) for a in rows if a['status'] != 'rejected'],
+            'rejected': [application_out(a) for a in rows if a['status'] == 'rejected']}
+
+
+@router.post('/applications/{app_id}/status', dependencies=WRITE)
+def application_status(request: Request, app_id: str, body: StatusIn):
+    if not applications.set_status(app_id, body.status, body.reason):
+        raise partners.NotFound
+    note(request, 'application-status', 'application', app_id,
+         f'{body.status} {body.reason or ""}'.strip())
+    return {'status': body.status}
+
+
+@router.post('/applications/{app_id}/approve', status_code=201, dependencies=WRITE)
+def approve_application(request: Request, app_id: str, body: ApproveIn):
+    pid = partners.approve(app_id, body.shopId, body.lat, body.lon)
+    note(request, 'application-approve', 'partner', pid)
+    return {'id': pid}
+
+
+@router.post('/applications/{app_id}/delete', dependencies=WRITE)
+def delete_application(request: Request, app_id: str):
+    if not applications.delete(app_id):
+        raise partners.NotFound
+    note(request, 'application-delete', 'application', app_id)
+    return {'status': 'deleted'}
+
+
+# ----------------------------------------------------------------- partners ---
+Day = Annotated[date, AfterValidator(rules.not_future)]
+
+
+class DetailsIn(BaseModel):
+    contactName: rules.text(80)
+    contactPhone: rules.Mobile
+    ssm: rules.Ssm
+    address: rules.text(300)
+    lat: rules.Lat
+    lon: rules.Lon
+    shopId: Optional[str] = Field(None, pattern=rules.SHOP_ID)
+    notes: Annotated[str, BeforeValidator(rules.tidy), Field(max_length=500)] = ''
+
+    def columns(self) -> dict:
+        return {'contact_name': self.contactName, 'contact_phone': self.contactPhone,
+                'ssm': self.ssm, 'address': self.address, 'lat': self.lat, 'lon': self.lon,
+                'shop_id': self.shopId, 'notes': self.notes}
+
+
+class CreateIn(DetailsIn):
+    ssmChecked: Literal[True]
+    addressChecked: Literal[True]
+    agreedOn: Day
+
+
+class DraftIn(BaseModel):
+    rev: int
+    content: rules.Content
+
+
+class PublishIn(BaseModel):
+    rev: int
+
+
+class TermIn(BaseModel):
+    plan: Literal['trial', 'paid']
+    amountRm: Optional[int] = Field(None, ge=1, le=9999)
+    paidOn: Optional[Day] = None
+    endsOn: date
+
+    @model_validator(mode='after')
+    def fits_the_plan(self):
+        paid = self.plan == 'paid'
+        if paid != (self.amountRm is not None) or paid != (self.paidOn is not None):
+            raise ValueError('a paid plan has an amount and a date, a free one has neither')
+        if self.endsOn > rules.today() + LONGEST_TERM:
+            raise ValueError('is too far away')
+        return self
+
+
+def partner_out(r: dict, taps: dict) -> dict:
+    urls = {}
+    if photo_store.enabled():
+        shown = {p['id'] for v in (r['draft'], r['live']) if v for p in v['photos']}
+        urls = {i: {size: photo_store.signed_url(name) for size, name in partners.keys(i).items()}
+                for i in shown}
+    return {
+        'id': r['id'], 'shopId': r['shop_id'], 'state': partners.state(r), 'rev': r['rev'],
+        'contactName': r['contact_name'], 'contactPhone': r['contact_phone'], 'ssm': r['ssm'],
+        'address': r['address'], 'lat': r['lat'], 'lon': r['lon'], 'notes': r['notes'],
+        'agreedOn': r['agreed_on'], 'ssmCheckedOn': r['ssm_checked_on'],
+        'addressCheckedOn': r['address_checked_on'],
+        'plan': r['plan'], 'amountRm': r['amount_rm'], 'paidOn': r['paid_on'],
+        'startsOn': r['starts_on'], 'endsOn': r['ends_on'], 'endedOn': r['ended_on'],
+        'draft': r['draft'], 'live': r['live'], 'changed': r['draft'] != r['live'],
+        'missing': rules.missing(rules.Content(**r['draft'])),
+        'photoUrls': urls, 'taps': taps,
+    }
+
+
+@router.get('/partners', dependencies=READ)
+def list_partners():
+    return [partner_out(r, taps) for r, taps in partners.for_owner()]
+
+
+@router.post('/partners', status_code=201, dependencies=WRITE)
+def create_partner(request: Request, body: CreateIn):
+    pid = partners.create(body.columns(), body.agreedOn)
+    note(request, 'partner-create', 'partner', pid)
+    return {'id': pid}
+
+
+@router.post('/partners/{pid}/details', dependencies=WRITE)
+def partner_details(request: Request, pid: str, body: DetailsIn):
+    partners.save_details(pid, body.columns())
+    note(request, 'partner-details', 'partner', pid)
+    return {'status': 'saved'}
+
+
+@router.post('/partners/{pid}/draft', dependencies=WRITE)
+def partner_draft(request: Request, pid: str, body: DraftIn):
+    rev = partners.save_draft(pid, body.rev, body.content)
+    note(request, 'partner-draft', 'partner', pid)
+    return {'rev': rev}
+
+
+@router.post('/partners/{pid}/publish', dependencies=WRITE)
+def publish_partner(request: Request, pid: str, body: PublishIn):
+    partners.publish(pid, body.rev)
+    note(request, 'partner-publish', 'partner', pid)
+    return {'status': 'published'}
+
+
+@router.post('/partners/{pid}/hide', dependencies=WRITE)
+def hide_partner(request: Request, pid: str):
+    partners.hide(pid)
+    note(request, 'partner-hide', 'partner', pid)
+    return {'status': 'draft'}
+
+
+@router.post('/partners/{pid}/end', dependencies=WRITE)
+def end_partner(request: Request, pid: str):
+    partners.end(pid)
+    note(request, 'partner-end', 'partner', pid)
+    return {'status': 'ended'}
+
+
+@router.post('/partners/{pid}/term', dependencies=WRITE)
+def partner_term(request: Request, pid: str, body: TermIn):
+    partners.set_term(pid, body.plan, body.amountRm, body.paidOn, body.endsOn)
+    note(request, 'partner-term', 'partner', pid, f'{body.plan} until {body.endsOn}')
+    return {'status': 'saved'}
+
+
+@router.post('/partners/{pid}/delete', dependencies=WRITE)
+def delete_partner(request: Request, pid: str):
+    partners.delete(pid)
+    note(request, 'partner-delete', 'partner', pid)
+    return {'status': 'deleted'}

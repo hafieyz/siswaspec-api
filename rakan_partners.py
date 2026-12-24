@@ -1,0 +1,385 @@
+"""Partner shops: from draft to live card to end.
+
+  * draft and live are the same JSON shape (rakan_rules.Content). Only
+    publish() writes live, so students never see half an edit.
+  * rev rises with every change to the draft. Saving or publishing with an
+    older rev is refused, so two open tabs can't undo each other.
+  * Whatever can make a card live, or move a live one, takes one lock and then
+    counts, so a campus never gets more than MOST_PER_CAMPUS.
+  * A photo is public only while it is in live. Off both versions, it is
+    marked gone, its files are deleted, then its row. If the bucket is down,
+    the row stays and the daily tidy-up tries again.
+"""
+import logging
+import secrets
+import threading
+from datetime import date, timedelta
+
+from psycopg.errors import UniqueViolation
+from psycopg.types.json import Jsonb
+
+import db
+import photo_image
+import photo_store
+import rakan_applications
+import rakan_rules as rules
+
+log = logging.getLogger('siswaspec')
+
+KEEP_MONTHS = 12  # after the end: then private details and photos are deleted
+TAP_KINDS = ('open', 'code', 'whatsapp', 'directions', 'phone')
+_LOCK = 20261225  # any fixed number: pg_advisory_xact_lock
+
+
+class NotFound(Exception): pass
+class Stale(Exception): pass
+class Full(Exception): pass
+class Taken(Exception): pass
+class DatePassed(Exception): pass
+class NotEnded(Exception): pass
+class TooMany(Exception): pass
+class UnknownPhoto(Exception): pass
+
+
+class NotReady(Exception):
+    def __init__(self, missing: list[str]):
+        self.missing = missing
+
+
+def keys(photo_id: str) -> dict[str, str]:
+    return {size: f'partners/{photo_id}-{size}.webp' for size in ('full', 'card')}
+
+
+# ------------------------------------------------------------------ helpers ---
+def _get(conn, pid: str) -> dict:
+    """The partner, locked until the transaction ends."""
+    row = conn.execute('select * from partners where id = %s for update', (pid,)).fetchone()
+    if row is None:
+        raise NotFound
+    return row
+
+
+def _set(conn, pid: str, **values) -> dict:
+    # Column names come only from this file.
+    cols = ', '.join(f'{k} = %({k})s' for k in values)
+    try:
+        return conn.execute(f'update partners set {cols} where id = %(pid)s returning *',
+                            {**values, 'pid': pid}).fetchone()
+    except UniqueViolation:
+        raise Taken
+
+
+def _one_at_a_time(conn) -> None:
+    conn.execute('select pg_advisory_xact_lock(%s)', (_LOCK,))
+
+
+def _check_room(conn, row: dict, count_drafts: bool = False) -> None:
+    """Full when a campus near this shop would have more than its share."""
+    day = rules.today()
+
+    def holds(r):
+        return rules.is_live(r, day) or (count_drafts and r['status'] == 'draft')
+    if not holds(row):
+        return
+    others = [r for r in conn.execute("select * from partners where status <> 'ended' and id <> %s",
+                                      (row['id'],)).fetchall() if holds(r)]
+    for campus in rules.campuses_near(row['lat'], row['lon']):
+        near = sum(rules.km(r['lat'], r['lon'], campus['lat'], campus['lon']) <= rules.NEAR_KM
+                   for r in others)
+        if near >= rules.MOST_PER_CAMPUS:
+            raise Full
+
+
+def _tap_id(row: dict) -> str:
+    return row['shop_id'] or row['id']
+
+
+# ----------------------------------------------------------- make and change ---
+def _insert(conn, d: dict, draft: dict, agreed_on: date) -> str:
+    pid = 'rk-' + secrets.token_hex(6)
+    day = rules.today()
+    try:
+        row = conn.execute(
+            'insert into partners (id, shop_id, contact_name, contact_phone, ssm, ssm_key, '
+            'address, lat, lon, notes, agreed_on, ssm_checked_on, address_checked_on, draft) '
+            'values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *',
+            (pid, d['shop_id'], d['contact_name'], d['contact_phone'], d['ssm'],
+             rules.ssm_key(d['ssm']), d['address'], d['lat'], d['lon'], d.get('notes', ''),
+             agreed_on, day, day, Jsonb(draft))).fetchone()
+    except UniqueViolation:
+        raise Taken
+    _check_room(conn, row, count_drafts=True)
+    return pid
+
+
+def approve(app_id: str, shop_id: str | None, lat: float, lon: float) -> str:
+    """Turn an application into a draft partner. The application is deleted:
+    everything worth keeping has moved."""
+    with db.pool().connection() as conn:
+        _one_at_a_time(conn)
+        a = conn.execute(
+            "delete from partner_applications where id = %s returning *, "
+            "(created_at at time zone 'Asia/Kuala_Lumpur')::date as sent_on", (app_id,)).fetchone()
+        if a is None:
+            raise NotFound
+        draft = rules.Content(
+            name=a['shop_name'], place=a['area'], whatsapp=a['contact_phone'],
+            services=[{'key': k} for k in a['services'][:6]])
+        return _insert(conn, {**a, 'shop_id': shop_id, 'lat': lat, 'lon': lon},
+                       draft.model_dump(mode='json'), a['sent_on'])
+
+
+def create(details: dict, agreed_on: date) -> str:
+    with db.pool().connection() as conn:
+        _one_at_a_time(conn)
+        draft = rules.Content(whatsapp=details['contact_phone'])
+        return _insert(conn, details, draft.model_dump(mode='json'), agreed_on)
+
+
+def save_details(pid: str, details: dict) -> None:
+    with db.pool().connection() as conn:
+        _one_at_a_time(conn)
+        old = _get(conn, pid)
+        day = rules.today()
+        checked = {}
+        if details['ssm'] != old['ssm']:
+            checked['ssm_checked_on'] = day
+        if any(details[k] != old[k] for k in ('address', 'lat', 'lon')):
+            checked['address_checked_on'] = day
+        _check_room(conn, _set(conn, pid, **details, ssm_key=rules.ssm_key(details['ssm']),
+                               **checked))
+
+
+def save_draft(pid: str, rev: int, content: rules.Content) -> int:
+    with db.pool().connection() as conn:
+        if _get(conn, pid)['rev'] != rev:
+            raise Stale
+        known = {r['id'] for r in conn.execute(
+            'select id from partner_photos where partner_id = %s and not gone', (pid,)).fetchall()}
+        if not {p.id for p in content.photos} <= known:
+            raise UnknownPhoto
+        row = _set(conn, pid, draft=Jsonb(content.model_dump(mode='json')), rev=rev + 1)
+        _mark_gone(conn, row)
+    _delete_gone(pid)
+    return row['rev']
+
+
+def publish(pid: str, rev: int) -> None:
+    with db.pool().connection() as conn:
+        _one_at_a_time(conn)
+        row = _get(conn, pid)
+        if row['rev'] != rev:
+            raise Stale
+        missing = rules.missing(rules.Content(**row['draft']))
+        if missing:
+            raise NotReady(missing)
+        day = rules.today()
+        ends = row['ends_on'] or rules.add_months(day, rules.FREE_MONTHS)
+        if day > ends + timedelta(days=rules.EXTRA_DAYS):
+            raise DatePassed
+        conn.execute('update partners set published_at = now() where id = %s', (pid,))
+        row = _set(conn, pid, status='published', live=Jsonb(row['draft']), ended_on=None,
+                   starts_on=row['starts_on'] or day, ends_on=ends)
+        _check_room(conn, row)
+        _mark_gone(conn, row)
+    _delete_gone(pid)
+
+
+def hide(pid: str) -> None:
+    """Off the site, dates kept. An ended partner stays ended."""
+    with db.pool().connection() as conn:
+        if _get(conn, pid)['status'] == 'published':
+            _mark_gone(conn, _set(conn, pid, status='draft', live=None))
+    _delete_gone(pid)
+
+
+def end(pid: str, on: date | None = None) -> None:
+    with db.pool().connection() as conn:
+        if _get(conn, pid)['status'] != 'ended':
+            _mark_gone(conn, _set(conn, pid, status='ended', live=None,
+                                  ended_on=on or rules.today()))
+    _delete_gone(pid)
+
+
+def set_term(pid: str, plan: str, amount_rm: int | None, paid_on: date | None,
+             ends_on: date) -> None:
+    with db.pool().connection() as conn:
+        _one_at_a_time(conn)
+        _get(conn, pid)
+        _check_room(conn, _set(conn, pid, plan=plan, amount_rm=amount_rm, paid_on=paid_on,
+                               ends_on=ends_on))
+
+
+def delete(pid: str) -> None:
+    """Files first, then everything we hold. StoreDown leaves the row."""
+    with db.pool().connection() as conn:
+        if _get(conn, pid)['status'] != 'ended':
+            raise NotEnded
+        conn.execute('update partner_photos set gone = true where partner_id = %s', (pid,))
+    if not _delete_gone(pid):
+        raise photo_store.StoreDown('photos not deleted')
+    with db.pool().connection() as conn:
+        conn.execute("delete from partners where id = %s and status = 'ended'", (pid,))
+
+
+# ------------------------------------------------------------------- photos ---
+def _mark_gone(conn, row: dict) -> None:
+    used = [p['id'] for version in (row['draft'], row['live']) if version
+            for p in version['photos']]
+    conn.execute('update partner_photos set gone = true where partner_id = %s and id <> all(%s)',
+                 (row['id'], used))
+
+
+def _delete_gone(pid: str | None = None) -> bool:
+    """Delete the files, then the rows, of photos marked gone. False if any
+    are left because the bucket could not be reached."""
+    with db.pool().connection() as conn:
+        ids = [r['id'] for r in conn.execute(
+            'select id from partner_photos where gone and (%s::text is null or partner_id = %s) '
+            'limit 100', (pid, pid)).fetchall()]
+    if not ids:
+        return True
+    try:
+        if not photo_store.enabled():
+            raise photo_store.StoreDown('photos are off')
+        photo_store.delete([name for i in ids for name in keys(i).values()])
+    except photo_store.StoreDown:
+        log.warning('rakan: %s photo(s) not deleted yet; trying again tomorrow', len(ids))
+        return False
+    with db.pool().connection() as conn:
+        conn.execute('delete from partner_photos where gone and id = any(%s)', (ids,))
+    return True
+
+
+def add_photo(pid: str, label: str, data: bytes) -> tuple[str, int]:
+    """Clean and store a photo and add it to the end of the draft."""
+    full, card = photo_image.clean(data)
+    photo_id = secrets.token_hex(16)
+    names = keys(photo_id)
+    saved = False
+    try:
+        photo_store.put(names['full'], full)
+        photo_store.put(names['card'], card)
+        with db.pool().connection() as conn:
+            row = _get(conn, pid)
+            draft = row['draft']
+            if len(draft['photos']) >= 5:
+                raise TooMany
+            draft['photos'].append({'id': photo_id, 'label': label})
+            conn.execute('insert into partner_photos (id, partner_id) values (%s, %s)',
+                         (photo_id, pid))
+            row = _set(conn, pid, draft=Jsonb(draft), rev=row['rev'] + 1)
+        saved = True
+    finally:
+        if not saved:
+            try:
+                photo_store.delete(list(names.values()))
+            except photo_store.StoreDown:
+                log.warning('rakan: unused files left in the bucket: %s', photo_id)
+    return photo_id, row['rev']
+
+
+def photo_url(pid: str, photo_id: str, size: str) -> str | None:
+    """A short-lived link, only for a photo on a live card."""
+    if not photo_store.enabled():
+        return None
+    with db.pool().connection() as conn:
+        row = conn.execute('select * from partners where id = %s', (pid,)).fetchone()
+    if (row is None or not rules.is_live(row, rules.today())
+            or photo_id not in [p['id'] for p in row['live']['photos']]):
+        return None
+    return photo_store.signed_url(keys(photo_id)[size])
+
+
+# ------------------------------------------------------------------ reading ---
+def cards() -> dict:
+    day = rules.today()
+    with db.pool().connection() as conn:
+        rows = conn.execute("select * from partners where status = 'published' "
+                            'order by id').fetchall()
+    live = [r for r in rows if rules.is_live(r, day)]
+    return {'feePaid': any(r['plan'] == 'paid' for r in live),
+            'partners': [rules.public_card(r, day) for r in live]}
+
+
+def is_live_tap_id(tap_id: str) -> bool:
+    """True when a live partner's taps are counted under this id."""
+    with db.pool().connection() as conn:
+        rows = conn.execute("select * from partners where status = 'published' "
+                            'and coalesce(shop_id, id) = %s', (tap_id,)).fetchall()
+    return any(rules.is_live(r, rules.today()) for r in rows)
+
+
+def state(row: dict) -> str:
+    if row['status'] != 'published':
+        return row['status']
+    return 'live' if rules.is_live(row, rules.today()) else 'stopped'
+
+
+def for_owner() -> list[tuple[dict, dict]]:
+    """(partner, taps this and last month), newest first."""
+    this = rules.today().replace(day=1)
+    last = rules.add_months(this, -1)
+    with db.pool().connection() as conn:
+        rows = conn.execute('select * from partners order by created_at desc, id').fetchall()
+        taps = conn.execute(
+            'select shop_id, kind, day >= %s as recent, sum(count)::int as n from shop_taps '
+            'where day >= %s and shop_id = any(%s) group by 1, 2, 3',
+            (this, last, [_tap_id(r) for r in rows])).fetchall()
+    out = []
+    for r in rows:
+        totals = {m: dict.fromkeys(TAP_KINDS, 0) for m in ('thisMonth', 'lastMonth')}
+        for t in taps:
+            if t['shop_id'] == _tap_id(r):
+                totals['thisMonth' if t['recent'] else 'lastMonth'][t['kind']] = t['n']
+        out.append((r, totals))
+    return out
+
+
+def reminders(conn) -> dict:
+    """The owner's to-do counts for the Overview."""
+    day = rules.today()
+    waiting = conn.execute("select count(*)::int as n from partner_applications "
+                           "where status = 'new'").fetchone()['n']
+    live = [r for r in conn.execute("select * from partners where status = 'published'").fetchall()
+            if rules.is_live(r, day)]
+    priced = [date.fromisoformat(r['live']['pricesOn']) for r in live if r['live']['pricesOn']]
+    return {'waiting': waiting,
+            'endingSoon': sum(r['ends_on'] <= day + timedelta(days=14) for r in live),
+            'priceChecks': sum(day >= rules.add_months(d, rules.PRICES_CHECK_MONTHS)
+                               for d in priced)}
+
+
+# ------------------------------------------------------------ daily tidy-up ---
+_kept_on: date | None = None
+_kept_lock = threading.Lock()
+
+
+def housekeeping_due() -> bool:
+    """True once a day. There is no timer: a visit to the site starts it."""
+    global _kept_on
+    with _kept_lock:
+        if _kept_on == rules.today():
+            return False
+        _kept_on = rules.today()
+        return True
+
+
+def housekeeping() -> None:
+    """Delete what the privacy page says we no longer keep. Never raises."""
+    try:
+        day = rules.today()
+        with db.pool().connection() as conn:
+            rakan_applications.delete_old(conn, day)
+            rows = conn.execute("select * from partners where status <> 'draft'").fetchall()
+        for r in rows:
+            last_day = r['ended_on'] or r['ends_on'] + timedelta(days=rules.EXTRA_DAYS)
+            if day > rules.add_months(last_day, KEEP_MONTHS):
+                end(r['id'], last_day)
+                try:
+                    delete(r['id'])
+                except photo_store.StoreDown:
+                    pass  # logged; the row waits for tomorrow
+        _delete_gone()
+    except Exception:
+        log.exception('rakan: daily tidy-up failed')

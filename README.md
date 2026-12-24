@@ -32,7 +32,10 @@ check working unchanged.
 | POST | `/api/submissions/{id}/photo` | one-time code from posting the review, rate-limited |
 | GET | `/api/submissions/{id}/photo?size=card\|full` | none; approved photos only |
 | POST | `/api/qa/{id}/report` | none, rate-limited |
-| POST | `/api/shops/{id}/tap/directions\|phone` | none, rate-limited; adds one to that shop's total for the day, keeps nothing about the visitor |
+| POST | `/api/shops/{id}/tap/{kind}` | none, rate-limited; adds one to that shop's total for the day, keeps nothing about the visitor. `directions` and `phone` for every shop; `whatsapp`, `open` and `code` count only for a live partner |
+| POST | `/api/partner-applications` | none, rate-limited; the form on Jadi Rakan |
+| GET | `/api/partners` | none; live partner cards only |
+| GET | `/api/partners/{id}/photo/{photo}?size=card\|full` | none; photos on a live card only |
 | POST | `/api/qa/answers/{id}/report` | none, rate-limited |
 
 ## Security posture
@@ -87,6 +90,8 @@ a change to the hot read path.
 | `SISWASPEC_PHOTO_LIMIT` | uploads per visitor, default `3/minute;20/day` |
 | `SISWASPEC_GLOBAL_PHOTO_LIMIT` | uploads, all visitors together, default `30/minute` |
 | `SISWASPEC_PHOTO_READ_LIMIT` | photo views per visitor, default `600/minute` (a campus shares one address) |
+| `SISWASPEC_APPLY_LIMIT` | partner applications per visitor, default `3/minute;10/day` |
+| `SISWASPEC_GLOBAL_APPLY_LIMIT` | partner applications, all visitors together, default `20/minute` |
 
 `docs_url`, `redoc_url` and `openapi_url` are disabled — no schema surface for
 a prober to enumerate.
@@ -118,6 +123,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-13_admin.sql` | Adds the admin dashboard's tables (login lockout, used codes, action log). See "Admin dashboard" below |
 | `2026-12-24_review_photos.sql` | Adds the photo tables and three admin log actions. Photos stay off until it has run and the bucket is connected |
 | `2026-12-24_shop_taps.sql` | Adds `shop_taps`, the daily totals for the nearby shops' buttons. The tap endpoint answers 503 until it has been run |
+| `2026-12-25_rakan_partners.sql` | Adds partner applications, partners and their photos, and the admin log actions for them. The partner routes answer 503 until it has been run |
 
 ## Reported posts
 
@@ -199,6 +205,27 @@ The admin tests need `pip install pytest` and run as part of
 owner connection: DeepSeek balance, chats, shop taps. Until the advisor's
 `2026-12-13_admin_overview.sql` has run, its `advisor` and `clicks` panels are
 `null`; `moderation` still answers.
+
+## Partner shops (Rakan)
+
+A shop applies on the Jadi Rakan page, the owner approves it in the admin, and
+its card shows once the owner publishes it. Design: the site repo,
+`docs/superpowers/specs/2026-12-24-rakan-accounts-design.md`.
+
+- `rakan_rules.py`: what is allowed, dates, distances, and `public_card()`, the
+  only thing that decides what students receive.
+- `rakan_applications.py`: applications. A repeated phone or SSM number is
+  marked for the owner; the sender always gets the same answer.
+- `rakan_partners.py`: `draft` is edited, `live` is public, and only publishing
+  copies one to the other. At most 5 partners within 10 km of a campus.
+- `admin_rakan.py`: the owner's routes.
+- `campuses.json` is a copy of the site's `data/campuses.json`. Update both.
+- Contact name and number, SSM number, address, notes and payment details are
+  never in a public answer. The WhatsApp number on the card is a separate field
+  the shop agrees to show.
+- The first visit of each day starts a tidy-up: rejected applications go after
+  90 days, those outside the area or on the waiting list after 12 months, and
+  ended partners after 12 months.
 
 ## Photos on reviews
 

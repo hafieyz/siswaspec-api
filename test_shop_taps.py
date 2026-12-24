@@ -70,7 +70,7 @@ def test_a_new_day_counts_again(client, monkeypatch):
     assert sorted(r['count'] for r in rows()) == [1, 10]
 
 
-@pytest.mark.parametrize('path', ['X y/tap/phone', 'a/tap/phone', 'o-n1/tap/whatsapp', 'o-n1/tap/x',
+@pytest.mark.parametrize('path', ['X y/tap/phone', 'a/tap/phone', 'o-n1/tap/x',
                                   'o' * 61 + '/tap/phone'])
 def test_wrong_shop_or_button_refused(client, path):
     assert client.post('/api/shops/' + path).status_code == 422
