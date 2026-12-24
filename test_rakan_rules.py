@@ -120,7 +120,7 @@ def test_live_until_seven_days_after_the_end():
 def test_public_card_has_only_these_keys():
     out = rules.public_card(row(), date(2026, 12, 30))
     assert set(out) == {'id', 'shopId', 'lat', 'lon', 'name', 'place', 'hours', 'phone', 'whatsapp',
-                        'services', 'pricesOn', 'askPrice', 'offer', 'photos'}
+                        'services', 'pricesOn', 'askPrice', 'closedUntil', 'offer', 'photos'}
     assert out['id'] == 'rk-1' and out['askPrice'] is False
     assert out['services'][0] == {'key': 'windows', 'priceRm': 50}
     assert 'RAHSIA' not in str(out) and '60199999999' not in str(out)

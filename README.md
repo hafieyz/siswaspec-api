@@ -35,6 +35,7 @@ check working unchanged.
 | POST | `/api/shops/{id}/tap/{kind}` | none, rate-limited; adds one to that shop's total for the day, keeps nothing about the visitor. `directions` and `phone` for every shop; `whatsapp`, `open` and `code` count only for a live partner |
 | POST | `/api/partner-applications` | none, rate-limited; the form on Jadi Rakan |
 | GET | `/api/partners` | none; live partner cards only |
+| GET, POST | `/rakan-api/*` | a partner shop's own login, its own page only |
 | GET | `/api/partners/{id}/photo/{photo}?size=card\|full` | none; photos on a live card only |
 | POST | `/api/qa/answers/{id}/report` | none, rate-limited |
 
@@ -91,6 +92,10 @@ a change to the hot read path.
 | `SISWASPEC_GLOBAL_PHOTO_LIMIT` | uploads, all visitors together, default `30/minute` |
 | `SISWASPEC_PHOTO_READ_LIMIT` | photo views per visitor, default `600/minute` (a campus shares one address) |
 | `SISWASPEC_APPLY_LIMIT` | partner applications per visitor, default `3/minute;10/day` |
+| `SISWASPEC_RAKAN_LOGIN_LIMIT` | partner shop logins and links per visitor, default `10/minute` |
+| `SISWASPEC_RAKAN_FORGOT_LIMIT` | forgotten passwords per visitor, default `3/minute;10/day` |
+| `SISWASPEC_RAKAN_WRITE_LIMIT` | changes a partner shop makes, per visitor, default `60/minute` |
+| `SISWASPEC_RAKAN_PHOTO_LIMIT` | partner shop photos per visitor, default `10/minute;60/day` |
 | `SISWASPEC_GLOBAL_APPLY_LIMIT` | partner applications, all visitors together, default `20/minute` |
 
 `docs_url`, `redoc_url` and `openapi_url` are disabled — no schema surface for
@@ -123,6 +128,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-13_admin.sql` | Adds the admin dashboard's tables (login lockout, used codes, action log). See "Admin dashboard" below |
 | `2026-12-24_review_photos.sql` | Adds the photo tables and three admin log actions. Photos stay off until it has run and the bucket is connected |
 | `2026-12-24_shop_taps.sql` | Adds `shop_taps`, the daily totals for the nearby shops' buttons. The tap endpoint answers 503 until it has been run |
+| `2026-12-26_rakan_login.sql` | Adds the partner shops' login, waiting changes, requests and closing dates. The shop routes answer 503 until it has been run |
 | `2026-12-25_rakan_partners.sql` | Adds partner applications, partners and their photos, and the admin log actions for them. The partner routes answer 503 until it has been run |
 
 ## Reported posts
@@ -219,6 +225,13 @@ its card shows once the owner publishes it. Design: the site repo,
 - `rakan_partners.py`: `draft` is edited, `live` is public, and only publishing
   copies one to the other. At most 5 partners within 10 km of a campus.
 - `admin_rakan.py`: the owner's routes.
+- `rakan_login.py`: one-time link, password and session of a shop. `rakan_api.py`
+  has its routes under `/rakan-api`, which the site forwards like `/admin-api`.
+  No route takes a shop id: the shop is always the one that is logged in.
+- `rakan_shop.py`: hours, phone and closing dates go live at once; name, prices,
+  photos and the offer wait in `draft` until the owner publishes or rejects.
+- `rakan_requests.py`: what a shop asks the owner to do. A request alone changes
+  nothing.
 - `campuses.json` is a copy of the site's `data/campuses.json`. Update both.
 - Contact name and number, SSM number, address, notes and payment details are
   never in a public answer. The WhatsApp number on the card is a separate field

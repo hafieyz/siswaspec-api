@@ -7,13 +7,15 @@ from datetime import date, timedelta
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from psycopg.errors import UndefinedTable
+from psycopg.errors import UndefinedColumn, UndefinedTable
 from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, model_validator
 
 import admin_store
 import photo_store
 import rakan_applications as applications
+import rakan_login as login
 import rakan_partners as partners
+import rakan_requests as requests
 import rakan_rules as rules
 from admin import ip_hash, iso_dt, require_admin, require_configured, require_write
 
@@ -32,6 +34,10 @@ def rakan_errors():
         raise HTTPException(status_code=409, detail='full')
     except partners.Taken:
         raise HTTPException(status_code=409, detail='listing taken')
+    except login.NumberInUse:
+        raise HTTPException(status_code=409, detail='number in use')
+    except requests.AlreadyOpen:
+        raise HTTPException(status_code=409, detail='already open')
     except partners.DatePassed:
         raise HTTPException(status_code=409, detail='end date passed')
     except partners.NotEnded:
@@ -44,7 +50,7 @@ def rakan_errors():
         raise HTTPException(status_code=422, detail={'missing': exc.missing})
     except photo_store.StoreDown:
         raise HTTPException(status_code=503, detail='photos not available')
-    except UndefinedTable:
+    except (UndefinedTable, UndefinedColumn):
         raise HTTPException(status_code=503, detail='Rakan not available')
 
 
@@ -169,11 +175,6 @@ class TermIn(BaseModel):
 
 
 def partner_out(r: dict, taps: dict) -> dict:
-    urls = {}
-    if photo_store.enabled():
-        shown = {p['id'] for v in (r['draft'], r['live']) if v for p in v['photos']}
-        urls = {i: {size: photo_store.signed_url(name) for size, name in partners.keys(i).items()}
-                for i in shown}
     return {
         'id': r['id'], 'shopId': r['shop_id'], 'state': partners.state(r), 'rev': r['rev'],
         'contactName': r['contact_name'], 'contactPhone': r['contact_phone'], 'ssm': r['ssm'],
@@ -184,7 +185,11 @@ def partner_out(r: dict, taps: dict) -> dict:
         'startsOn': r['starts_on'], 'endsOn': r['ends_on'], 'endedOn': r['ended_on'],
         'draft': r['draft'], 'live': r['live'], 'changed': r['draft'] != r['live'],
         'missing': rules.missing(rules.Content(**r['draft'])),
-        'photoUrls': urls, 'taps': taps,
+        'photoUrls': partners.photo_urls(r), 'taps': taps,
+        # Part B. .get(): the columns may not exist until its migration has run.
+        'hasPassword': bool(r.get('password_hash')), 'rejectReason': r.get('reject_reason'),
+        'sentAt': iso_dt(r['sent_at']) if r.get('sent_at') else None,
+        'closedUntil': rules.closed_until(r, rules.today()),
     }
 
 
@@ -247,3 +252,50 @@ def delete_partner(request: Request, pid: str):
     partners.delete(pid)
     note(request, 'partner-delete', 'partner', pid)
     return {'status': 'deleted'}
+
+
+# ---------------------------------------------------- the shop's own login ---
+class RejectIn(BaseModel):
+    rev: int
+    reason: Optional[rules.text(300)]  # the shop sees it; none puts the changes back
+
+
+class DecideIn(BaseModel):
+    status: Literal['open', 'done', 'dismissed']
+
+
+@router.post('/partners/{pid}/link', status_code=201, dependencies=WRITE)
+def partner_link(request: Request, pid: str):
+    """The code is shown once, here. It is not logged and can't be read again."""
+    code, until = login.make_link(pid)
+    note(request, 'partner-link', 'partner', pid)
+    return {'code': code, 'expiresAt': iso_dt(until)}
+
+
+@router.post('/partners/{pid}/logout', dependencies=WRITE)
+def partner_logout(request: Request, pid: str):
+    login.logout_everywhere(pid)
+    note(request, 'partner-logout', 'partner', pid)
+    return {'status': 'logged out'}
+
+
+@router.post('/partners/{pid}/reject', dependencies=WRITE)
+def reject_changes(request: Request, pid: str, body: RejectIn):
+    partners.reject(pid, body.rev, body.reason)
+    note(request, 'partner-reject', 'partner', pid, '' if body.reason else 'undone')
+    return {'status': 'rejected' if body.reason else 'waiting'}
+
+
+@router.get('/requests', dependencies=READ)
+def list_requests():
+    return [{'id': r['id'], 'kind': r['kind'], 'value': r['value'], 'partnerId': r['partner_id'],
+             'shopName': r['shop_name'], 'contactPhone': r['contact_phone'],
+             'address': r['address'], 'endsOn': r['ends_on'], 'createdAt': iso_dt(r['created_at'])}
+            for r in requests.for_owner()]
+
+
+@router.post('/requests/{rid}', dependencies=WRITE)
+def decide_request(request: Request, rid: str, body: DecideIn):
+    pid = requests.decide(rid, body.status)
+    note(request, 'partner-request', 'partner', pid, body.status)
+    return {'status': body.status}
