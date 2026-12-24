@@ -32,6 +32,7 @@ check working unchanged.
 | POST | `/api/submissions/{id}/photo` | one-time code from posting the review, rate-limited |
 | GET | `/api/submissions/{id}/photo?size=card\|full` | none; approved photos only |
 | POST | `/api/qa/{id}/report` | none, rate-limited |
+| POST | `/api/shops/{id}/tap/directions\|phone` | none, rate-limited; adds one to that shop's total for the day, keeps nothing about the visitor |
 | POST | `/api/qa/answers/{id}/report` | none, rate-limited |
 
 ## Security posture
@@ -116,6 +117,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-12_post_reports.sql` | Adds `post_reports` for "Laporkan". The report endpoints answer 503 until it has been run |
 | `2026-12-13_admin.sql` | Adds the admin dashboard's tables (login lockout, used codes, action log). See "Admin dashboard" below |
 | `2026-12-24_review_photos.sql` | Adds the photo tables and three admin log actions. Photos stay off until it has run and the bucket is connected |
+| `2026-12-24_shop_taps.sql` | Adds `shop_taps`, the daily totals for the nearby shops' buttons. The tap endpoint answers 503 until it has been run |
 
 ## Reported posts
 

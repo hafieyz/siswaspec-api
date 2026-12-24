@@ -292,3 +292,40 @@ def test_missing_advisor_tables(client, fixed_clock, monkeypatch):
     assert data['advisor'] is None and data['clicks'] is None
     assert set(data['moderation']) == {'reported', 'hidden'}
     assert data['generatedAt'] == '2026-12-14T06:05:00Z'
+
+
+# -------------------------------------------------------------- shop taps -----
+@pytest.fixture
+def taps():
+    def wipe():
+        with db.pool().connection() as conn:
+            conn.execute('truncate shop_taps')
+    wipe()
+    yield
+    wipe()
+
+
+def test_shop_taps_totals_and_order(client, fixed_clock, taps):
+    with db.pool().connection() as conn:
+        for day, shop, kind, n in [
+                ('2026-12-14', 'o-b', 'directions', 3), ('2026-12-08', 'o-b', 'phone', 2),
+                ('2026-12-07', 'o-a', 'directions', 5), ('2026-11-15', 'o-c', 'phone', 1),
+                ('2026-11-14', 'o-c', 'phone', 90),  # 31 days back: left out
+                ('2026-12-14', 'o-a', 'open', 7)]:   # partner buttons: step 2
+            conn.execute('insert into shop_taps values (%s, %s, %s, %s)', (day, shop, kind, n))
+    assert fetch(client, fixed_clock).json()['shopTaps'] == {
+        'last7': 5, 'last30': 11,
+        'topShops': [{'id': 'o-a', 'directions': 5, 'phone': 0},
+                     {'id': 'o-b', 'directions': 3, 'phone': 2},
+                     {'id': 'o-c', 'directions': 0, 'phone': 1}]}
+
+
+def test_shop_taps_missing_table_leaves_the_rest(client, fixed_clock, taps):
+    with db.pool().connection() as conn:
+        conn.execute('alter table shop_taps rename to shop_taps_away')
+    try:
+        data = fetch(client, fixed_clock).json()
+    finally:
+        with db.pool().connection() as conn:
+            conn.execute('alter table shop_taps_away rename to shop_taps')
+    assert data['shopTaps'] is None and data['moderation'] is not None
