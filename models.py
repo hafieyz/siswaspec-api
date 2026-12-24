@@ -111,6 +111,7 @@ class SubmissionOut(BaseModel):
     helpfulCount: int
     isSeed: bool
     createdAt: datetime
+    hasPhoto: bool = False
 
 
 class AnswerOut(BaseModel):
