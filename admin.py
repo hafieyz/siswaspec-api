@@ -202,19 +202,22 @@ _POSTS = """
            s.laptop_brand || ' ' || s.laptop_model as title, s.review_text as text,
            null::text as question_title, s.status, s.created_at,
            (select count(*) from post_reports r
-            where r.kind = 'submission' and r.post_id = s.id)::int as reports
+            where r.kind = 'submission' and r.post_id = s.id)::int as reports,
+           0 as answers
     from laptop_submissions s where not s.is_seed
     union all
     select 'question', q.id, q.asked_by, q.question_title, q.question_body,
            null::text, q.status, q.created_at,
            (select count(*) from post_reports r
-            where r.kind = 'question' and r.post_id = q.id)::int
+            where r.kind = 'question' and r.post_id = q.id)::int,
+           (select count(*) from qa_answers x where x.question_id = q.id)::int
     from qa_questions q where not q.is_seed
     union all
     select 'answer', a.id, a.answered_by, null::text, a.body,
            q.question_title, a.status, a.created_at,
            (select count(*) from post_reports r
-            where r.kind = 'answer' and r.post_id = a.id)::int
+            where r.kind = 'answer' and r.post_id = a.id)::int,
+           0
     from qa_answers a join qa_questions q on q.id = a.question_id
     where not a.is_seed
 """
@@ -232,17 +235,20 @@ def iso_dt(d: datetime) -> str:
     return d.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def post_out(r: dict) -> dict:
+def post_out(r: dict, with_photo: set[str]) -> dict:
     return {'kind': r['kind'], 'id': r['id'], 'author': r['author'], 'title': r['title'],
             'text': r['text'], 'questionTitle': r['question_title'], 'status': r['status'],
-            'reports': r['reports'], 'createdAt': iso_dt(r['created_at'])}
+            'reports': r['reports'], 'createdAt': iso_dt(r['created_at']),
+            'answers': r['answers'],
+            'hasPhoto': r['kind'] == 'submission' and r['id'] in with_photo}
 
 
 @router.get('/posts', dependencies=[Depends(require_admin)])
 def posts(list_name: Literal['reported', 'hidden', 'latest'] = Query(alias='list')):
     with db.pool().connection() as conn:
         rows = conn.execute(f'select * from ({_POSTS}) p {_LISTS[list_name]}').fetchall()
-    return [post_out(r) for r in rows]
+        with_photo = photos.having(conn, [r['id'] for r in rows if r['kind'] == 'submission'])
+    return [post_out(r, with_photo) for r in rows]
 
 
 def set_status(request: Request, action: str, kind: str, post_id: str) -> dict:
@@ -277,6 +283,73 @@ def hide(request: Request, kind: str, post_id: str):
              dependencies=[Depends(require_admin), Depends(require_write)])
 def unhide(request: Request, kind: str, post_id: str):
     return set_status(request, 'unhide', kind, post_id)
+
+
+class Refused(Exception):
+    """A post that cannot be deleted: (HTTP status, detail)."""
+
+
+def delete_rows(kind: str, post_id: str) -> int | None:
+    """Delete one hidden post with its reports, and a question's answers with
+    theirs. The number of answers, or None when a review's photo must go first."""
+    table = TABLES[kind]
+    with db.pool().connection() as conn:  # one transaction, committed on exit
+        # The lock also keeps out a new answer or photo until this is done.
+        row = conn.execute(f'select status from {table} where id = %s and not is_seed '
+                           'for update', (post_id,)).fetchone()
+        if row is None:
+            raise Refused(404, 'not found')
+        if row['status'] == 'approved':
+            raise Refused(409, 'still showing')
+        if kind == 'submission' and photos.having(conn, [post_id]):
+            return None
+        answers = []
+        if kind == 'question':
+            answers = [r['id'] for r in conn.execute(
+                'delete from qa_answers where question_id = %s returning id', (post_id,))]
+            conn.execute("delete from post_reports where kind = 'answer' and post_id = any(%s)",
+                         (answers,))
+        conn.execute('delete from post_reports where kind = %s and post_id = %s', (kind, post_id))
+        conn.execute(f'delete from {table} where id = %s', (post_id,))
+    return len(answers)
+
+
+def delete_post(kind: str, post_id: str) -> int:
+    """Delete a hidden post for good; returns how many answers went with it.
+    The photo goes before the review, so no file is left without its row."""
+    if kind not in TABLES:
+        raise Refused(404, 'unknown kind')
+    if not 1 <= len(post_id) <= POST_ID_MAX:
+        raise Refused(404, 'not found')
+    for _ in range(3):  # again if another photo arrived in between
+        answers = delete_rows(kind, post_id)
+        if answers is not None:
+            return answers
+        if not photo_store.enabled():
+            break
+        photo = photos.start_delete(post_id)
+        if photo:
+            try:
+                photos.finish_delete(post_id, photo['file_key'])
+            except photo_store.StoreDown:
+                break
+    raise Refused(503, 'bucket not reachable')
+
+
+@router.post('/posts/{kind}/{post_id}/delete',
+             dependencies=[Depends(require_admin), Depends(require_write)])
+def delete(request: Request, kind: str, post_id: str):
+    def log(ok: bool, detail: str = '') -> None:
+        admin_store.log('delete', ok, kind if kind in TABLES else None, post_id[:POST_ID_MAX],
+                        detail=detail, ip_hash=ip_hash(request))
+    try:
+        answers = delete_post(kind, post_id)
+    except Refused as refused:
+        status, detail = refused.args
+        log(False, detail)
+        raise HTTPException(status_code=status, detail=detail)
+    log(True)
+    return {'deleted': True, 'answers': answers}
 
 
 # ----------------------------------------------------------------- photos -----

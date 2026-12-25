@@ -143,6 +143,17 @@ def approve(submission_id: str) -> bool:
             "where submission_id = %s and status = 'pending'", (submission_id,)).rowcount == 1
 
 
+def having(conn, ids: list[str]) -> set[str]:
+    """Which of these reviews have a photo. None when the table is missing."""
+    try:
+        with conn.transaction():  # savepoint: the caller's transaction goes on
+            rows = conn.execute('select submission_id from submission_photos '
+                                'where submission_id = any(%s)', (ids,)).fetchall()
+    except psycopg.errors.UndefinedTable:
+        return set()
+    return {r['submission_id'] for r in rows}
+
+
 def start_delete(submission_id: str) -> dict | None:
     """Take the photo out of public view first, whatever the bucket does next.
     Returns its file_key and whether it had been approved, or None."""
