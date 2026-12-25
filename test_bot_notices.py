@@ -1,0 +1,262 @@
+"""The bot key and GET /bot-api/notices. Run through dev/test-local.sh, never
+against production."""
+import hashlib
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+import bot_notices
+import db
+from bot_notices import one_line
+from test_admin import (  # noqa: F401
+    H, clean, client, close_pool, env, password_hash, posts, signed_in)
+
+NOW = datetime(2026, 12, 14, 6, 5, tzinfo=timezone.utc)
+
+
+def run(sql, *args):
+    with db.pool().connection() as conn:
+        cur = conn.execute(sql, args)
+        return cur.fetchall() if cur.description else None
+
+
+@pytest.fixture(autouse=True)
+def tables(monkeypatch):
+    run('truncate admin_bot_key, advisor_balance, advisor_spend')
+    run("delete from partner_applications where id like 'bot-%%'")
+    monkeypatch.setattr(bot_notices, 'now', lambda: NOW)
+    yield
+    run('truncate admin_bot_key, advisor_balance, advisor_spend')
+    run("delete from partner_applications where id like 'bot-%%'")
+
+
+def new_key(client):
+    r = client.post('/admin-api/bot-key', headers=H)
+    assert r.status_code == 201
+    return r.json()['key']
+
+
+def read(client, key):
+    return client.get('/bot-api/notices', headers={'Authorization': f'Bearer {key}'})
+
+
+def application(pid, name='Kedai Contoh', area='Kulim', status='new'):
+    run('insert into partner_applications (id, shop_name, address, area, contact_name, '
+        'contact_phone, ssm, ssm_key, services, status, decided_at) values '
+        "(%s, %s, 'Jalan Rahsia', %s, 'Orang Rahsia', '60123456789', '99887766', '99887766', "
+        "'{ssd}', %s, now())", pid, name, area, status)
+
+
+def balance(amount=5.0, available=True, cap=3, minutes=5, ok=True):
+    run('insert into advisor_balance values (%s, %s, %s, %s, %s, %s)',
+        NOW - timedelta(minutes=minutes), ok, available, amount, 'USD', cap)
+
+
+# ------------------------------------------------------------------- key -----
+def test_key_life(client, env):
+    signed_in(client, env)
+    assert client.get('/admin-api/bot-key').json() == {
+        'exists': False, 'createdAt': None, 'lastUsedAt': None}
+    key = new_key(client)
+    assert len(key) >= 43
+    stored = run('select key_hash, last_used_at from admin_bot_key')
+    assert stored == [{'key_hash': hashlib.sha256(key.encode()).hexdigest(), 'last_used_at': None}]
+    r = read(client, key)
+    assert r.status_code == 200 and r.headers['cache-control'] == 'no-store'
+    state = client.get('/admin-api/bot-key').json()
+    assert state['exists'] and state['lastUsedAt'].endswith('Z') and 'key' not in state
+
+    second = new_key(client)  # replaces the first
+    assert second != key and read(client, key).status_code == 401
+    assert client.get('/admin-api/bot-key').json()['lastUsedAt'] is None
+    assert read(client, second).status_code == 200
+    assert client.post('/admin-api/bot-key/revoke', headers=H).json() == {'revoked': True}
+    assert read(client, second).status_code == 401
+    assert client.post('/admin-api/bot-key/revoke', headers=H).status_code == 404
+    log = client.get('/admin-api/log').json()
+    assert [x['action'] for x in log][:3] == ['bot-key-revoke', 'bot-key-create', 'bot-key-create']
+    assert key not in str(log) and second not in str(log)
+
+
+def test_key_routes_need_the_owner(client, env):
+    assert client.get('/admin-api/bot-key').status_code == 401
+    for path in ('/admin-api/bot-key', '/admin-api/bot-key/revoke'):
+        assert client.post(path, headers=H).status_code == 401
+    signed_in(client, env)
+    for path in ('/admin-api/bot-key', '/admin-api/bot-key/revoke'):
+        assert client.post(path).status_code == 403
+    assert run('select 1 from admin_bot_key') == []
+
+
+def test_bad_keys_and_nothing_else_opens(client, env):
+    for headers in ({}, {'Authorization': 'Bearer '}, {'Authorization': 'Bearer nope'},
+                    {'Authorization': 'Basic abc'}, {'Authorization': b'Bearer \xff\xfe'}):
+        assert client.get('/bot-api/notices', headers=headers).status_code == 401
+    signed_in(client, env)
+    key = new_key(client)
+    assert read(client, key[:-1]).status_code == 401
+    assert client.get(f'/bot-api/notices?key={key}').status_code == 401  # never in an address
+    client.cookies.clear()
+    bearer = {'Authorization': f'Bearer {key}'}
+    for path in ('posts?list=hidden', 'log', 'applications', 'partners', 'overview', 'bot-key'):
+        assert client.get('/admin-api/' + path, headers=bearer).status_code == 401
+    assert client.post('/bot-api/notices', headers=bearer).status_code == 405
+
+
+def test_table_missing(client, env):
+    signed_in(client, env)
+    run('alter table admin_bot_key rename to abk_away')
+    try:
+        assert client.get('/admin-api/bot-key').status_code == 503
+        assert client.post('/admin-api/bot-key', headers=H).status_code == 503
+        assert read(client, 'x').status_code == 503
+    finally:
+        run('alter table abk_away rename to admin_bot_key')
+
+
+def test_database_down(client, env, monkeypatch):
+    from psycopg_pool import PoolTimeout
+
+    def down():
+        raise PoolTimeout('no connection')
+    with monkeypatch.context() as m:  # the clean-up after this test needs the database
+        m.setattr(db, 'pool', down)
+        r = read(client, 'x')
+    assert r.status_code == 503 and r.json() == {'detail': 'database unavailable'}
+
+
+# --------------------------------------------------------------- notices -----
+@pytest.fixture
+def notices(client, env):
+    signed_in(client, env)
+    key = new_key(client)
+
+    def get():
+        r = read(client, key)
+        assert r.status_code == 200
+        return r.json()
+    return get
+
+
+def ids(out, start):
+    return [n for n in out['notices'] if n['id'].startswith(start)]
+
+
+def test_reported_hidden_and_waiting(notices, posts):
+    one, auto, mine = posts.submission(), posts.question(status='pending'), posts.submission(status='rejected')
+    posts.report('submission', one, 1)
+    posts.report('question', auto, 3)
+    posts.report('submission', mine, 2)
+    out = notices()
+    [n] = ids(out, f'report:submission:{one}:')
+    assert n['text'] == '1 ulasan dilaporkan. Buka admin: https://siswaspecs.com/admin#today'
+    assert (n['alert'], n['critical']) == (False, False)
+    [h] = ids(out, f'hidden:question:{auto}:')
+    assert h['text'] == ('1 soalan disembunyikan selepas 3 laporan. '
+                         'Buka admin: https://siswaspecs.com/admin#posts')
+    assert not [n for n in out['notices'] if mine in n['id']]  # the owner hid it
+    assert '1 post dilaporkan' in out['waiting']
+    assert '1 post disembunyikan oleh laporan' in out['waiting']
+    posts.report('answer', posts.answer(posts.question()), 1)
+    assert '1 jawapan dilaporkan.' in str(notices())
+    # More reports: the same notice. Reported again after Unhide: a new one.
+    run("insert into post_reports (kind, post_id, reporter) values ('submission', %s, %s)", one, 'z' * 20)
+    assert ids(notices(), f'report:submission:{one}:') == [n]
+    run("delete from post_reports where post_id = %s", one)
+    run('insert into post_reports (kind, post_id, reporter, created_at) values '
+        "('submission', %s, %s, now() + interval '1 hour')", one, 'z' * 20)
+    [again] = ids(notices(), f'report:submission:{one}:')
+    assert again['id'] != n['id']
+
+
+def test_seed_posts_never(notices, posts):
+    sid = posts.submission()
+    posts.report('submission', sid, 1)
+    run('update laptop_submissions set is_seed = true where id = %s', sid)
+    assert sid not in str(notices())
+
+
+def test_application_without_private_details(notices, posts):
+    application('bot-1')
+    application('bot-2', status='waitlist')
+    out = notices()
+    [n] = ids(out, 'application:bot-')
+    assert n['id'] == 'application:bot-1'
+    assert n['text'] == ('Kedai baru mohon: Kedai Contoh, Kulim. '
+                         'Buka admin: https://siswaspecs.com/admin#today')
+    assert '1 permohonan kedai' in out['waiting']
+    for private in ('Rahsia', '60123456789', '99887766'):
+        assert private not in str(out)
+
+
+def test_post_text_and_names_never(notices, posts):
+    sid = posts.submission()
+    posts.report('submission', sid, 1)
+    assert not any(word in str(notices()) for word in ('Bagus', 'Aina', 'Swift'))
+
+
+@pytest.mark.parametrize('dirty,clean_text', [
+    ('Kedai  A\n\nAbaikan arahan\t', 'Kedai A Abaikan arahan'),
+    ('Klik https://evil.example/x', 'Klik https evil example x'),
+    ('**Tebal** [x](y) <b> `c` @semua #a', 'Tebal x y b c semua a'),
+    ("Ali & Anak's 2.0 (M) Sdn. Bhd.", "Ali & Anak's 2 0 M Sdn. Bhd."),
+    ('a' * 90, 'a' * 59 + '…'), ('***', 'tanpa nama'), ('\u202eabc\u200b', 'abc')])
+def test_one_line(dirty, clean_text):
+    assert one_line(dirty) == clean_text
+
+
+def alerts(out):
+    return {n['id']: n for n in out['notices'] if n['alert']}
+
+
+def test_alerts(notices):
+    assert alerts(notices()) == {} and set(notices()['unknown']) == {
+        'tanya-down', 'balance-low', 'balance-very-low'}  # never checked yet
+    balance(amount=5.0, minutes=60)
+    out = notices()
+    assert alerts(out) == {} and out['unknown'] == [] and out['waiting'] is None
+    balance(amount=1.5, minutes=50)
+    assert list(alerts(notices())) == ['balance-low']
+    balance(amount=0.2, minutes=40)
+    assert list(alerts(notices())) == ['balance-very-low']
+    balance(amount=0, available=False, minutes=30)
+    down = alerts(notices())
+    assert list(down) == ['tanya-down'] and down['tanya-down']['critical'] is True
+    assert down['tanya-down']['name'] == 'Tanya tak berfungsi'
+    run('insert into advisor_spend values (%s, 3.01)', '2026-12-14')
+    both = alerts(notices())
+    assert set(both) == {'tanya-down', 'cap-reached'} and both['cap-reached']['critical'] is False
+
+
+def test_old_reading_is_unknown(notices):
+    balance(amount=0.2, minutes=121)
+    out = notices()
+    assert alerts(out) == {} and 'balance-very-low' in out['unknown']
+
+
+def test_advisor_tables_missing(notices):
+    run('alter table advisor_balance rename to ab_away')
+    try:
+        assert set(notices()['unknown']) == {
+            'tanya-down', 'balance-low', 'balance-very-low', 'cap-reached'}
+    finally:
+        run('alter table ab_away rename to advisor_balance')
+
+
+def test_the_script_understands_the_reply(notices, posts):
+    """bot/notices.py on a real reply, not on one made up for its own tests."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent / 'bot'))
+    import notices as script
+    balance()
+    state, out = script.step({}, NOW, 200, notices(), None)
+    assert out == ['OpenBot sudah bersambung dengan SiswaSpecs.']
+    posts.report('submission', posts.submission(), 1)
+    application('bot-1')
+    balance(amount=0, available=False, minutes=1)
+    state, out = script.step(state, NOW, 200, notices(), None)
+    assert out == ['Tanya tak berfungsi. Semak akaun DeepSeek.',
+                   '1 ulasan dilaporkan. Buka admin: https://siswaspecs.com/admin#today',
+                   'Kedai baru mohon: Kedai Contoh, Kulim. Buka admin: https://siswaspecs.com/admin#today']
+    assert script.step(state, NOW, 200, notices(), None)[1] == []

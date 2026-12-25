@@ -28,6 +28,7 @@ import psycopg
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Path, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse
+from psycopg_pool import PoolTimeout
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from starlette.concurrency import run_in_threadpool
@@ -35,6 +36,7 @@ from starlette.requests import ClientDisconnect
 
 import admin
 import admin_rakan
+import bot_notices
 import db
 import photo_image
 import photo_store
@@ -99,7 +101,7 @@ async def admin_no_store(request, call_next):
     # Every /admin-api and /rakan-api response (errors and 204s included) is
     # private: a CDN or proxy in front must never cache a signed-in answer. Public /api is untouched.
     response = await call_next(request)
-    if request.url.path.startswith(('/admin-api', '/rakan-api')):
+    if request.url.path.startswith(('/admin-api', '/rakan-api', '/bot-api')):
         response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -195,6 +197,8 @@ GLOBAL_TAP_KEY = lambda request: 'global-tap'  # noqa: E731 - intentional consta
 APPLY_LIMIT = os.environ.get('SISWASPEC_APPLY_LIMIT', '3/minute;10/day')
 GLOBAL_APPLY_LIMIT = os.environ.get('SISWASPEC_GLOBAL_APPLY_LIMIT', '20/minute')
 GLOBAL_APPLY_KEY = lambda request: 'global-apply'  # noqa: E731 - intentional constant key
+# The owner's assistant asks every 15 minutes (bot_notices.py).
+BOT_LIMIT = os.environ.get('SISWASPEC_BOT_LIMIT', '20/minute')
 IP_SALT = os.environ.get('SISWASPEC_IP_SALT') or secrets.token_hex(16)
 if not os.environ.get('SISWASPEC_IP_SALT'):
     log.warning('SISWASPEC_IP_SALT not set: report hashes use a random salt until restart')
@@ -577,6 +581,22 @@ def tap_shop(request: Request,
     except psycopg.errors.UndefinedTable:
         log.error('shop taps: table missing; run migrations/2026-12-24_shop_taps.sql')
         raise HTTPException(status_code=503, detail='shop taps not available yet')
+
+
+# --------------------------------------------------- the owner's assistant ---
+@app.get('/bot-api/notices')
+@limiter.limit(BOT_LIMIT)
+def get_bot_notices(request: Request):
+    try:
+        if not bot_notices.use_key(request.headers.get('authorization')):
+            raise HTTPException(status_code=401, detail='wrong key')
+        return bot_notices.current()
+    except psycopg.errors.UndefinedTable:
+        log.error('bot: table missing; run migrations/2026-12-28_bot_key.sql')
+        raise HTTPException(status_code=503, detail='notices not available yet')
+    except (PoolTimeout, psycopg.OperationalError):
+        log.exception('bot notices: database unavailable')
+        raise HTTPException(status_code=503, detail='database unavailable')
 
 
 # ---------------------------------------------------- partner shops (Rakan) ---

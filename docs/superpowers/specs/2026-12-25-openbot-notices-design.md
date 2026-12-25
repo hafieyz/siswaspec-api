@@ -30,7 +30,9 @@ can message the owner. It tells; it never changes anything on SiswaSpecs.
    SHA-256 is stored. Both actions are in the log. One small table, so one SQL file.
 2. **`GET /bot-api/notices`** with `Authorization: Bearer KEY`. Reads only, and the
    key opens nothing else. Returns what is true now: `{generatedAt, notices: [{id,
-   critical, alert, text, link}], waiting: text or null}`. 401 for a wrong or revoked
+   critical, alert, text, name}], unknown: [ids], waiting: text or null}`. The link is
+   in the text; `name` is for "Sudah pulih"; `unknown` lists the alerts that cannot be
+   judged now, so silence about them is not taken for a recovery. 401 for a wrong or revoked
    key, 503 when the database is down, rate limited. The balance and cap come from
    the same functions as the Numbers page.
    - An id stays the same while the thing lasts. A post's id holds the time of its
@@ -57,10 +59,9 @@ can message the owner. It tells; it never changes anything on SiswaSpecs.
 Actions by the bot, other bots or keys, photos and shop requests waiting (they are on
 Today), GitHub Actions failures other than late prices.
 
-## Not known yet
-Which OpenBot this is, and whether its schedule can run a script and send the output.
-The owner tries that with a two-line test script before part 3 is relied on. If it
-cannot, OpenBot reads the same address itself and follows the same rules in words.
+## Tried first
+25 Dec 2026: the owner's OpenBot ran a two-line test script every 15 minutes and sent
+its output word for word, so part 3 is a script.
 
 ## Tests
 API: key made, used, replaced, revoked; only a hash stored; every notice and its id;

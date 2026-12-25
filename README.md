@@ -38,6 +38,7 @@ check working unchanged.
 | GET, POST | `/rakan-api/*` | a partner shop's own login, its own page only |
 | GET | `/api/partners/{id}/photo/{photo}?size=card\|full` | none; photos on a live card only |
 | POST | `/api/qa/answers/{id}/report` | none, rate-limited |
+| GET | `/bot-api/notices` | the key of the owner's assistant, rate-limited; reads only |
 
 ## Security posture
 
@@ -131,6 +132,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-26_rakan_login.sql` | Adds the partner shops' login, waiting changes, requests and closing dates. The shop routes answer 503 until it has been run |
 | `2026-12-26_shop_pin.sql` | Adds the map position to partner applications and address requests. Without it, one that has a position gets 503; the rest works |
 | `2026-12-25_rakan_partners.sql` | Adds partner applications, partners and their photos, and the admin log actions for them. The partner routes answer 503 until it has been run |
+| `2026-12-28_bot_key.sql` | Adds the table for OpenBot's key and two admin log actions. The bot routes answer 503 until it has been run |
 
 ## Reported posts
 
@@ -213,6 +215,21 @@ The admin tests need `pip install pytest` and run as part of
 owner connection: DeepSeek balance, chats, shop taps. Until the advisor's
 `2026-12-13_admin_overview.sql` has run, its `advisor` and `clicks` panels are
 `null`; `moderation` still answers.
+
+### Notices for the owner's assistant (OpenBot)
+
+`GET /bot-api/notices` with `Authorization: Bearer KEY` says what needs the owner
+now: reported and hidden posts, new shop applications, and trouble with Tanya. It
+only reads, and the key opens nothing else. It never sends a person's name, a
+phone number or the text of a post.
+
+- The owner makes the key in the admin (Numbers, "OpenBot"). It is shown once; the
+  database keeps only its SHA-256. A new key replaces the old one.
+- `bot_notices.py` holds the key and the notices. `bot/notices.py` runs at the
+  owner's side every 15 minutes, decides what is new and prints the messages.
+  `bot/README.md` has the text to give to OpenBot.
+- Run `2026-12-28_bot_key.sql` first; until then these routes answer 503.
+- Design: `docs/superpowers/specs/2026-12-25-openbot-notices-design.md`.
 
 ## Partner shops (Rakan)
 

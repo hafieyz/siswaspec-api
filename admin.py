@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 import admin_overview
 import admin_store
+import bot_notices
 import db
 import photo_store
 import photos
@@ -414,6 +415,39 @@ def overview():
     generated_at = datetime.fromtimestamp(now(), timezone.utc)
     with db.pool().connection() as conn:
         return admin_overview.overview(conn, generated_at)
+
+
+# ------------------------------------------------------- the bot's key -----
+def require_bot_key():
+    try:
+        yield
+    except UndefinedTable:  # migrations/2026-12-28_bot_key.sql has not run
+        raise HTTPException(status_code=503, detail='Bot key not available')
+
+
+@router.get('/bot-key', dependencies=[Depends(require_admin), Depends(require_bot_key)])
+def bot_key():
+    row = bot_notices.key_state()
+    used = row and row['last_used_at']
+    return {'exists': row is not None, 'createdAt': iso_dt(row['created_at']) if row else None,
+            'lastUsedAt': iso_dt(used) if used else None}
+
+
+@router.post('/bot-key', status_code=201,
+             dependencies=[Depends(require_admin), Depends(require_write), Depends(require_bot_key)])
+def create_bot_key(request: Request):
+    key = bot_notices.create_key()
+    admin_store.log('bot-key-create', True, ip_hash=ip_hash(request))
+    return {'key': key}
+
+
+@router.post('/bot-key/revoke',
+             dependencies=[Depends(require_admin), Depends(require_write), Depends(require_bot_key)])
+def revoke_bot_key(request: Request):
+    if not bot_notices.revoke_key():
+        raise HTTPException(status_code=404, detail='No key')
+    admin_store.log('bot-key-revoke', True, ip_hash=ip_hash(request))
+    return {'revoked': True}
 
 
 @router.get('/log', dependencies=[Depends(require_admin)])
