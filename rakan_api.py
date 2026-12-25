@@ -211,7 +211,7 @@ class RevIn(BaseModel):
     rev: int
 
 
-class RequestIn(BaseModel):
+class RequestIn(rules.Pin):
     kind: Literal['address', 'number', 'continue']
     address: Optional[rules.text(300)] = None
     phone: Optional[rules.Mobile] = None
@@ -221,6 +221,8 @@ class RequestIn(BaseModel):
         if ((self.kind == 'address') != (self.address is not None)
                 or (self.kind == 'number') != (self.phone is not None)):
             raise ValueError('an address or a number, for its own kind only')
+        if self.lat is not None and self.kind != 'address':
+            raise ValueError('a position only goes with an address')
         return self
 
 
@@ -273,5 +275,5 @@ def discard(row: Shop, body: RevIn):
 def ask(row: Shop, body: RequestIn):
     if body.kind != 'continue' and not shop.can_edit(row):
         raise shop.Ended
-    requests.add(row['id'], body.kind, body.address or body.phone)
+    requests.add(row['id'], body.kind, body.address or body.phone, body.lat, body.lon)
     return {'accepted': True}

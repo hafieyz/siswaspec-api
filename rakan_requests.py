@@ -23,17 +23,24 @@ _forgot_lock = threading.Lock()
 
 
 class AlreadyOpen(Exception): pass
+class NotAnAddress(Exception): pass
 
 
-def add(pid: str, kind: str, value: str | None = None) -> None:
+def add(pid: str, kind: str, value: str | None = None,
+        lat: float | None = None, lon: float | None = None) -> None:
     with db.pool().connection() as conn:
-        _add(conn, pid, kind, value)
+        rid = _add(conn, pid, kind, value)
+        if rid and lat is not None:  # on its own: without a pin, the columns are not needed
+            conn.execute('update partner_requests set lat = %s, lon = %s where id = %s',
+                         (lat, lon, rid))
 
 
-def _add(conn, pid: str, kind: str, value: str | None) -> None:
-    conn.execute('insert into partner_requests (id, partner_id, kind, value) '
-                 "values (%s, %s, %s, %s) on conflict (partner_id, kind) where status = 'open' "
-                 'do nothing', (secrets.token_hex(8), pid, kind, value))
+def _add(conn, pid: str, kind: str, value: str | None) -> str | None:
+    """The new request's id, or None when one of this kind is already open."""
+    row = conn.execute('insert into partner_requests (id, partner_id, kind, value) '
+                       "values (%s, %s, %s, %s) on conflict (partner_id, kind) where status = 'open' "
+                       'do nothing returning id', (secrets.token_hex(8), pid, kind, value)).fetchone()
+    return row and row['id']
 
 
 def forgot(phone: str) -> None:
@@ -61,21 +68,27 @@ def for_owner() -> list[dict]:
     with db.pool().connection() as conn:
         return conn.execute(
             "select r.*, coalesce(p.live->>'name', p.draft->>'name') as shop_name, "
-            'p.contact_phone, p.address, p.ends_on from partner_requests r '
+            "coalesce(p.live->>'place', p.draft->>'place') as place, "
+            'p.contact_phone, p.address, p.ends_on, p.lat as now_lat, p.lon as now_lon from partner_requests r '
             "join partners p on p.id = r.partner_id where r.status = 'open' "
             'order by r.created_at, r.id').fetchall()
 
 
-def decide(rid: str, status: str) -> str:
-    """Done, dismissed, or open again (undo). Done on a number changes it.
+def decide(rid: str, status: str, position: dict | None = None) -> str:
+    """Done, dismissed, or open again (undo). Done on a number changes it; done
+    on an address moves the shop when the owner gives lat, lon and place.
     Returns the partner's id."""
     with db.pool().connection() as conn:
         partners.one_at_a_time(conn)
         r = conn.execute('select * from partner_requests where id = %s for update',
                          (rid,)).fetchone()
-        # Only a dismissal can be undone: a number has already been changed.
+        # Only a dismissal can be undone: done has already changed the shop.
         if r is None or (r['status'] != 'open' if status != 'open' else r['status'] != 'dismissed'):
             raise partners.NotFound
+        if position:
+            if r['kind'] != 'address':
+                raise NotAnAddress
+            partners.move(conn, r['partner_id'], r['value'], **position)
         if status == 'done' and r['kind'] == 'number':
             _change_number(conn, r['partner_id'], r['value'])
         try:

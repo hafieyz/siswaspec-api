@@ -129,6 +129,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-24_review_photos.sql` | Adds the photo tables and three admin log actions. Photos stay off until it has run and the bucket is connected |
 | `2026-12-24_shop_taps.sql` | Adds `shop_taps`, the daily totals for the nearby shops' buttons. The tap endpoint answers 503 until it has been run |
 | `2026-12-26_rakan_login.sql` | Adds the partner shops' login, waiting changes, requests and closing dates. The shop routes answer 503 until it has been run |
+| `2026-12-26_shop_pin.sql` | Adds the map position to partner applications and address requests. Without it, one that has a position gets 503; the rest works |
 | `2026-12-25_rakan_partners.sql` | Adds partner applications, partners and their photos, and the admin log actions for them. The partner routes answer 503 until it has been run |
 
 ## Reported posts
@@ -232,6 +233,8 @@ its card shows once the owner publishes it. Design: the site repo,
   photos and the offer wait in `draft` until the owner publishes or rejects.
 - `rakan_requests.py`: what a shop asks the owner to do. A request alone changes
   nothing.
+- A shop marks its position in the form and in an address request. It is only a
+  suggestion: approving, or `position` in the answer to a request, decides it.
 - `campuses.json` is a copy of the site's `data/campuses.json`. Update both.
 - Contact name and number, SSM number, address, notes and payment details are
   never in a public answer. The WhatsApp number on the card is a separate field

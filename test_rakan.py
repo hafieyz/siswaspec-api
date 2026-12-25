@@ -99,6 +99,32 @@ def test_application_is_kept(client, owner):
     assert a['services'] == ['windows', 'ssd'] and a['createdAt'].endswith('Z')
 
 
+def test_an_application_keeps_the_pin_the_shop_placed(client, owner):
+    assert apply(client, **UPTM).status_code == 201
+    assert {k: waiting(owner)[0][k] for k in UPTM} == UPTM
+
+
+def test_an_application_without_a_pin_still_arrives(client, owner):
+    assert apply(client).status_code == 201  # the map did not load, or the older form
+    assert (waiting(owner)[0]['lat'], waiting(owner)[0]['lon']) == (None, None)
+
+
+@pytest.mark.parametrize('pin', [{'lat': 3.1}, {'lon': 101.7}, {'lat': 51.5, 'lon': -0.1},
+                                 {'lat': 101.7374, 'lon': 3.1276}, {'lat': 'x', 'lon': 101.7}])
+def test_half_a_pin_or_one_outside_malaysia_is_refused(client, pin):
+    assert apply(client, **pin).status_code == 422
+    assert run('select 1 from partner_applications') == []
+
+
+def test_the_owner_decides_the_position(client, owner):
+    """The shop's pin is only a suggestion: approving always sends a position."""
+    apply(client, **UPTM)
+    aid = waiting(owner)[0]['id']
+    assert owner(f'/applications/{aid}/approve', {**CHECKS, 'shopId': None}).status_code == 422
+    pid = approve(owner, aid, lat=3.13).json()['id']
+    assert (one(owner, pid)['lat'], one(owner, pid)['lon']) == (3.13, UPTM['lon'])
+
+
 def test_bad_form_and_bot(client):
     assert apply(client, agreeStore=False).status_code == 422
     r = apply(client, website='http://spam')

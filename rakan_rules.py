@@ -102,11 +102,24 @@ class Strict(BaseModel):
 
 
 # ------------------------------------------------------------------- input ---
-class ApplicationIn(BaseModel):
+class Pin(BaseModel):
+    """Where a shop says it is on the map. None: the map did not load, or an
+    older page sent this. The owner always decides the position that counts."""
+    lat: Optional[Lat] = None
+    lon: Optional[Lon] = None
+
+    @model_validator(mode='after')
+    def both_or_neither(self):
+        if (self.lat is None) != (self.lon is None):
+            raise ValueError('a position has two numbers')
+        return self
+
+
+class ApplicationIn(Pin):
     website: str = Field('', max_length=200)  # honeypot: people never see it
 
     shopName: text(80)
-    address: text(300)  # an address or a Google Maps link
+    address: text(300)
     area: text(80)
     contactName: text(80)
     whatsapp: Mobile
