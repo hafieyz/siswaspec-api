@@ -432,7 +432,7 @@ def test_reported_list_order(client, env, posts):
     assert mine[1] == {
         'kind': 'submission', 'id': one, 'author': 'Aina', 'title': 'Acer Swift 3',
         'text': 'Bagus.', 'questionTitle': None, 'status': 'approved', 'reports': 1,
-        'createdAt': '2026-12-01T00:00:00Z'}
+        'createdAt': '2026-12-01T00:00:00Z', 'answers': 0, 'hasPhoto': False}
 
 
 def test_list_shapes_for_question_and_answer(client, env, posts):
@@ -523,6 +523,85 @@ def test_seed_rows_never_listed_or_changed(client, env):
             r = client.post(f'/admin-api/posts/{kind}/{pid}/{action}', headers=H)
             assert r.status_code == 404
         assert status_of(table, pid) == before
+
+
+def remove(client, kind, pid, headers=H):
+    return client.post(f'/admin-api/posts/{kind}/{pid}/delete', headers=headers)
+
+
+def exists(table, pid):
+    with db.pool().connection() as conn:
+        return conn.execute(f'select 1 from {table} where id = %s', (pid,)).fetchone() is not None
+
+
+def reports_on(*ids):
+    with db.pool().connection() as conn:
+        return conn.execute('select count(*) as n from post_reports where post_id = any(%s)',
+                            (list(ids),)).fetchone()['n']
+
+
+@pytest.mark.parametrize('kind,status', [
+    ('submission', 'rejected'), ('submission', 'pending'), ('answer', 'rejected')])
+def test_delete_hidden_post(client, env, posts, kind, status):
+    parent = posts.question() if kind == 'answer' else None
+    pid = posts.answer(parent, status) if parent else posts.submission(status=status)
+    other = posts.submission(status='rejected')
+    posts.report(kind, pid, 3)
+    posts.report('submission', other, 1)
+    signed_in(client, env)
+    r = remove(client, kind, pid)
+    assert (r.status_code, r.json()) == (200, {'deleted': True, 'answers': 0})
+    assert not exists(admin.TABLES[kind], pid) and reports_on(pid) == 0
+    assert exists('laptop_submissions', other) and reports_on(other) == 1
+    assert parent is None or exists('qa_questions', parent)
+    assert pid not in {p['id'] for name in ('hidden', 'latest') for p in listed(client, name)}
+    assert remove(client, kind, pid).status_code == 404
+    log = client.get('/admin-api/log').json()[:2]
+    assert [(x['action'], x['ok'], x['kind'], x['postId'], x['detail']) for x in log] == [
+        ('delete', False, kind, pid, 'not found'), ('delete', True, kind, pid, '')]
+
+
+def test_delete_question_takes_its_answers(client, env, posts):
+    qid, kept = posts.question(status='rejected'), posts.question()
+    mine = [posts.answer(qid), posts.answer(qid, 'rejected'), posts.answer(qid)]
+    with db.pool().connection() as conn:
+        conn.execute('update qa_answers set is_seed = true where id = %s', (mine[2],))
+    other = posts.answer(kept)
+    posts.report('question', qid, 1)
+    posts.report('answer', mine[0], 2)
+    signed_in(client, env)
+    row = next(p for p in listed(client, 'hidden') if p['id'] == qid)
+    assert row['answers'] == 3
+    r = remove(client, 'question', qid)
+    assert (r.status_code, r.json()) == (200, {'deleted': True, 'answers': 3})
+    assert not exists('qa_questions', qid) and not any(exists('qa_answers', a) for a in mine)
+    assert reports_on(qid, *mine) == 0
+    assert exists('qa_questions', kept) and exists('qa_answers', other)
+
+
+def test_delete_needs_a_hidden_post(client, env, posts):
+    sid = posts.submission()
+    seed = posts.submission(status='rejected')
+    with db.pool().connection() as conn:
+        conn.execute('update laptop_submissions set is_seed = true where id = %s', (seed,))
+    signed_in(client, env)
+    assert remove(client, 'submission', sid).status_code == 409
+    assert client.get('/admin-api/log').json()[0]['detail'] == 'still showing'
+    assert remove(client, 'submission', seed).status_code == 404
+    assert remove(client, 'review', sid).status_code == 404
+    assert remove(client, 'question', sid).status_code == 404
+    assert remove(client, 'submission', 'x' * 65).status_code == 404
+    assert exists('laptop_submissions', sid) and exists('laptop_submissions', seed)
+
+
+def test_delete_guards(client, env, posts):
+    sid = posts.submission(status='rejected')
+    assert remove(client, 'submission', sid).status_code == 401
+    signed_in(client, env)
+    for headers in ({}, {'X-Admin': '1', 'Origin': 'https://evil.example'},
+                    {'Origin': 'https://siswaspecs.com'}):
+        assert remove(client, 'submission', sid, headers).status_code == 403
+    assert exists('laptop_submissions', sid)
 
 
 def test_hide_without_header_403(client, env, posts):

@@ -164,7 +164,8 @@ Remove it for good: `update ... set status = 'rejected' where id = '<id>';`
 
 ## Admin dashboard
 
-A private page at `siswaspecs.com/admin` for hiding and unhiding posts. You
+A private page at `siswaspecs.com/admin` for hiding and unhiding posts, and for
+deleting hidden ones (for good, with a question's answers and a review's photo). You
 sign in with a password and a Google Authenticator code. Until all four
 `ADMIN_*` variables are set, every `/admin-api` route answers 503.
 

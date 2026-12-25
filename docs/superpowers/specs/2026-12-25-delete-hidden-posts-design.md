@@ -1,6 +1,6 @@
 # Delete hidden posts from the admin page
 
-Status: waiting for the owner's approval. Goes first, before the OpenBot notices.
+Status: approved 25 Dec 2026. Goes first, before the OpenBot notices.
 
 ## Why
 The owner can hide a post but never remove it. Hidden is also where a post lands
@@ -28,7 +28,9 @@ when 3 different visitors report it (`status = 'pending'`), and nothing there sa
 - `GET /admin-api/posts` gains `answers` (questions) and `hasPhoto` (reviews).
 - Log action `delete`, with `not found`, `still showing` or `bucket not reachable`
   as the detail of a failure.
-- No migration.
+- One small migration, `2026-12-27_delete_posts.sql`: `admin_log` only accepts the
+  actions it lists, so `delete` is added. Found while building; the first version of
+  this design said there was none.
 
 ## Approaches
 1. **Delete the rows (chosen).** What was asked for, and personal text really goes.

@@ -1,6 +1,6 @@
 # Notices for the owner through OpenBot
 
-Status: waiting for the owner's approval. Goes second, after deleting hidden posts.
+Status: approved 25 Dec 2026. Goes second, after deleting hidden posts.
 
 ## Why
 The owner learns about a reported post, a new shop or a fault only by opening the

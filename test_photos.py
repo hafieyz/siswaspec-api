@@ -545,6 +545,81 @@ def test_admin_photos_off_or_no_tables(owner, store, monkeypatch):
         run('alter table sp_away rename to submission_photos')
 
 
+def delete_review(client, sid):
+    return client.post(f'/admin-api/posts/submission/{sid}/delete', headers=H)
+
+
+def hidden_with_photo(client, approved=True):
+    sid = with_photo(client, approved)
+    run("update laptop_submissions set status = 'rejected' where id = %s", sid)
+    return sid
+
+
+def hidden_row(client, sid):
+    rows = client.get('/admin-api/posts', params={'list': 'hidden'}).json()
+    return next((r for r in rows if r['id'] == sid), None)
+
+
+@pytest.mark.parametrize('approved', [True, False])
+def test_delete_review_takes_its_photo(owner, store, approved):
+    sid = hidden_with_photo(owner, approved)
+    kept = with_photo(owner)
+    assert hidden_row(owner, sid)['hasPhoto'] is True
+    assert delete_review(owner, sid).status_code == 200
+    assert hidden_row(owner, sid) is None and lists(owner) == {'waiting': [kept], 'approved': []}
+    assert len(store.files) == 2  # only the other review's photo
+
+
+def test_delete_review_waits_for_the_bucket(owner, store):
+    sid = hidden_with_photo(owner)
+    store.down = True
+    assert delete_review(owner, sid).status_code == 503
+    assert last_log(owner) == ('delete', False, 'submission', sid)
+    assert hidden_row(owner, sid)['hasPhoto'] is True and len(store.files) == 2
+    store.down = False
+    assert delete_review(owner, sid).status_code == 200 and store.files == {}
+
+
+def test_showing_review_keeps_its_photo(owner, store):
+    sid = with_photo(owner, approved=True)
+    assert delete_review(owner, sid).status_code == 409
+    assert view(owner, sid).status_code == 302 and len(store.files) == 2
+
+
+def test_photo_sent_while_deleting(owner, store, monkeypatch):
+    """A second photo arrives after the first was removed: it goes too."""
+    sid = hidden_with_photo(owner)
+    real = photos.finish_delete
+    sent = []
+
+    def finish(submission_id, file_key):
+        real(submission_id, file_key)
+        if not sent:
+            sent.append(1)
+            store.files.update({name: b'x' for name in photos.keys('a' * 32).values()})
+            run('insert into submission_photos (submission_id, file_key) values (%s, %s)',
+                sid, 'a' * 32)
+    monkeypatch.setattr(photos, 'finish_delete', finish)
+    assert delete_review(owner, sid).status_code == 200
+    assert store.files == {} and hidden_row(owner, sid) is None
+
+
+def test_delete_review_with_photos_off_or_no_tables(owner, store, monkeypatch):
+    sid, plain = hidden_with_photo(owner), post_review(owner)[0]
+    bare = post_review(owner)[0]
+    run("update laptop_submissions set status = 'rejected' where id = any(%s)", [plain, bare])
+    monkeypatch.setenv('PHOTO_BUCKET', '')
+    assert delete_review(owner, sid).status_code == 503 and hidden_row(owner, sid)
+    assert delete_review(owner, plain).status_code == 200
+    monkeypatch.setenv('PHOTO_BUCKET', 'photos-x1')
+    run('alter table submission_photos rename to sp_away')
+    try:
+        assert hidden_row(owner, bare)['hasPhoto'] is False
+        assert delete_review(owner, bare).status_code == 200
+    finally:
+        run('alter table sp_away rename to submission_photos')
+
+
 # ------------------------------------------------------- hostile uploads ---
 import asyncio  # noqa: E402
 
