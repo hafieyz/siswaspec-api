@@ -421,20 +421,27 @@ def test_new_shop_fills_in_its_page(owner, client, store):
     b = join(owner, pid)
     page = b.page()
     assert page['state'] == 'draft' and page['card'] is None
-    assert set(page['missing']) == {'name', 'place', 'hours', 'services', 'photos', 'offer'}
+    assert set(page['missing']) == {'name', 'place', 'hours', 'services', 'photos'}
     # The area is the owner's; a shop from an application already has it.
     owner(f'/partners/{pid}/draft', {'rev': 1, 'content': {**CONTENT, 'name': None, 'hours': None,
                                                           'services': [], 'offer': None, 'pricesOn': None}})
     assert b.draft({'name': 'Kedai B'}, send=False).status_code == 200
     r = b.draft({}, send=True)
     assert r.status_code == 422 and set(r.json()['detail']['missing']) == {
-        'hours', 'services', 'photos', 'offer'}
+        'hours', 'services', 'photos'}
     b.post('/hours', {'hours': 'Mo-Su 09:00-18:00'})
     b.post('/photos?label=front', content=jpeg(400, 300))
-    assert b.draft({'services': NEW, 'offer': OFFER}, send=True).status_code == 200
+    # An offer for students is the shop's choice, not a condition.
+    assert b.draft({'services': NEW}, send=True).status_code == 200
     assert cards(client) == []
     assert owner(f'/partners/{pid}/publish', {'rev': one(owner, pid)['rev']}).status_code == 200
     assert cards(client)[0]['name'] == 'Kedai B' and b.page()['state'] == 'live'
+    assert cards(client)[0]['offer'] is None
+    # It can add one later, and take it off again.
+    for offer in (OFFER, None):
+        assert b.draft({'offer': offer}, send=True).status_code == 200
+        assert owner(f'/partners/{pid}/publish', {'rev': one(owner, pid)['rev']}).status_code == 200
+        assert (cards(client)[0]['offer'] or {}).get('code') == (offer or {}).get('code')
 
 
 def test_photo_limits(shop):

@@ -47,8 +47,9 @@ def prices_waiting(row: dict) -> bool:
 
 
 def missing(content: rules.Content) -> list[str]:
-    """The five parts of the checklist, before a shop may send its page."""
-    return rules.missing(content) + [k for k in ('photos', 'offer') if not getattr(content, k)]
+    """What a shop still has to fill in before it may send its page. A photo is
+    asked of the shop, not of the owner; the student offer is optional."""
+    return rules.missing(content) + ([] if content.photos else ['photos'])
 
 
 # ------------------------------------------------------------------ at once ---
