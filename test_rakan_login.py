@@ -740,6 +740,8 @@ def test_before_the_migration(owner, client):
         sql = Path('migrations/2026-12-26_rakan_login.sql').read_text()
         run(sql)
         run(sql)  # twice is safe
+        # It put back its own list of log actions; the newest list goes last.
+        run(Path('migrations/2026-12-28_bot_key.sql').read_text())
     assert owner('/requests').json() == []
 
 

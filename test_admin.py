@@ -13,6 +13,7 @@ os.environ.setdefault('SISWASPEC_VOTE_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_READ_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_REPORT_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_ADMIN_LOGIN_LIMIT', '1000/minute')
+os.environ.setdefault('SISWASPEC_BOT_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_PHOTO_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_GLOBAL_PHOTO_LIMIT', '1000/minute')
 os.environ.setdefault('SISWASPEC_ALLOWED_ORIGINS',
