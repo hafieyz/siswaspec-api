@@ -581,7 +581,7 @@ def tap_shop(request: Request,
 
 # ---------------------------------------------------- partner shops (Rakan) ---
 def rakan_off() -> HTTPException:
-    log.error('rakan: tables missing; run migrations/2026-12-25_rakan_partners.sql')
+    log.error('rakan: tables or columns missing; run migrations/*_rakan_*.sql and *_shop_pin.sql')
     return HTTPException(status_code=503, detail='partners not available yet')
 
 
@@ -594,7 +594,7 @@ def apply_as_partner(request: Request, payload: rakan_rules.ApplicationIn):
             rakan_applications.add(payload)
         except rakan_applications.Paused:
             raise HTTPException(status_code=503, detail='applications are paused')
-        except psycopg.errors.UndefinedTable:
+        except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
             raise rakan_off()
     return {'accepted': True}
 

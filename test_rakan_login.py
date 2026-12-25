@@ -11,6 +11,7 @@ import test_admin  # noqa: F401  sets the env defaults before main is imported
 from test_admin import H, clean, client, close_pool, env, password_hash  # noqa: F401
 from test_photos import bucket_env, jpeg, run, store  # noqa: F401
 from test_rakan import CONTENT, DETAILS, cards, clock, fresh, make, one, owner  # noqa: F401
+from test_rakan_rules import FORM
 import main
 import rakan_api
 import rakan_login as login
@@ -581,6 +582,108 @@ def test_address_request_and_undo_clash(owner):
     b.post('/requests', {'kind': 'address', 'address': 'Lagi satu'})
     x = owner(f'/requests/{r["id"]}', {'status': 'open'})
     assert (x.status_code, x.json()['detail']) == (409, 'already open')
+
+
+NEW_PLACE = {'lat': 3.14, 'lon': 101.75, 'place': 'Pandan Indah, Kuala Lumpur'}
+
+
+def ask_to_move(owner, pid, **kw):
+    b = join(owner, pid)
+    r = b.post('/requests', {'kind': 'address', 'address': '88, Jalan Baharu',
+                             'lat': 3.14, 'lon': 101.75, **kw})
+    assert r.status_code == 202, r.text
+    return b, open_requests(owner)[0]
+
+
+def test_address_request_with_a_pin(owner, client):
+    pid = make(owner)
+    before = cards(client)[0]
+    b, r = ask_to_move(owner, pid)
+    assert (b.page()['lat'], b.page()['lon']) == (before['lat'], before['lon'])
+    assert (r['lat'], r['lon'], r['nowLat'], r['nowLon'], r['place']) == (
+        3.14, 101.75, before['lat'], before['lon'], CONTENT['place'])
+    assert cards(client)[0] == before  # asking alone moves nothing
+    # The owner's answer, not the request, is what counts.
+    path = f'/requests/{r["id"]}'
+    assert owner(path, {'status': 'done', 'position': {**NEW_PLACE, 'lat': 3.141}}).status_code == 200
+    card = cards(client)[0]
+    assert (card['lat'], card['lon'], card['place']) == (3.141, 101.75, NEW_PLACE['place'])
+    assert {k: v for k, v in card.items() if k not in ('lat', 'lon', 'place')} == {
+        k: v for k, v in before.items() if k not in ('lat', 'lon', 'place')}
+    page = b.page()
+    assert page['address'] == '88, Jalan Baharu' and page['draft']['place'] == NEW_PLACE['place']
+    assert open_requests(owner) == []
+
+
+def test_moving_keeps_changes_that_wait(owner):
+    pid = make(owner)
+    b, r = ask_to_move(owner, pid)
+    old_rev = b.page()['rev']
+    assert b.draft({'name': 'Nama Baharu'}, send=False).status_code == 200
+    run('update partners set sent_at = now()')
+    owner(f'/requests/{r["id"]}', {'status': 'done', 'position': NEW_PLACE})
+    page = b.page()
+    assert page['draft']['name'] == 'Nama Baharu' and page['live']['name'] == CONTENT['name']
+    assert page['sentAt'] and page['live']['place'] == NEW_PLACE['place']
+    assert page['rev'] > old_rev + 1  # an older tab can't put the old place back
+
+
+def test_marking_an_address_done_without_a_position_moves_nothing(owner, client):
+    """What the admin page sends until it has the map."""
+    pid = make(owner)
+    before = cards(client)
+    b, r = ask_to_move(owner, pid, lat=None, lon=None)
+    assert (r['lat'], r['lon']) == (None, None)
+    assert owner(f'/requests/{r["id"]}', {'status': 'done'}).status_code == 200
+    assert cards(client) == before and b.page()['address'] == DETAILS['address']
+
+
+def test_moving_next_to_a_full_campus_is_refused(owner, client):
+    away = {'lat': 5.0, 'lon': 103.0}
+    pid = make(owner, contactPhone='012-000 0000', **away)
+    for i in range(rules.MOST_PER_CAMPUS):
+        make(owner, contactPhone=f'012-111 111{i}')
+    b, r = ask_to_move(owner, pid)
+    x = owner(f'/requests/{r["id"]}', {'status': 'done', 'position': NEW_PLACE})
+    assert (x.status_code, x.json()['detail']) == (409, 'full')
+    assert b.page()['address'] == DETAILS['address'] and len(open_requests(owner)) == 1
+
+
+def test_a_position_only_goes_with_an_address(owner):
+    pid = make(owner)
+    b = join(owner, pid)
+    pin = {'lat': 3.14, 'lon': 101.75}
+    for bad in ({'kind': 'continue', **pin}, {'kind': 'number', 'phone': '012-222 2222', **pin},
+                {'kind': 'address', 'address': 'A', 'lat': 3.14},
+                {'kind': 'address', 'address': 'A', 'lat': 51.5, 'lon': -0.1}):
+        assert b.post('/requests', bad).status_code == 422, bad
+    b.post('/requests', {'kind': 'continue'})
+    path = f'/requests/{open_requests(owner)[0]["id"]}'
+    assert owner(path, {'status': 'done', 'position': NEW_PLACE}).status_code == 422
+    assert owner(path, {'status': 'dismissed', 'position': NEW_PLACE}).status_code == 422
+    assert len(open_requests(owner)) == 1
+
+
+def test_before_the_pin_migration(owner, client):
+    """Everything that sends no pin keeps working until the SQL has run."""
+    pid = make(owner)
+    b = join(owner, pid)
+    for table in ('partner_applications', 'partner_requests'):
+        run(f'alter table {table} drop lat, drop lon')
+    pin = {'lat': 3.14, 'lon': 101.75}
+    try:
+        assert client.post('/api/partner-applications', json=FORM).status_code == 201
+        assert owner('/applications').json()['waiting'][0]['lat'] is None
+        assert client.post('/api/partner-applications', json={**FORM, **pin}).status_code == 503
+        assert b.post('/requests', {'kind': 'address', 'address': 'A'}).status_code == 202
+        assert open_requests(owner)[0]['lat'] is None and b.me().status_code == 200
+        owner(f'/requests/{open_requests(owner)[0]["id"]}', {'status': 'dismissed'})
+        assert b.post('/requests', {'kind': 'address', 'address': 'A', **pin}).status_code == 503
+    finally:
+        sql = Path('migrations/2026-12-26_shop_pin.sql').read_text()
+        run(sql)
+        run(sql)  # twice is safe
+    assert client.post('/api/partner-applications', json={**FORM, **pin}).status_code == 201
 
 
 def test_tidy_up(owner, clock):

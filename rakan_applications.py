@@ -23,11 +23,15 @@ def add(a: rules.ApplicationIn) -> None:
                          "where status = 'new'").fetchone()['n']
         if n >= WAITING_MAX:
             raise Paused
+        aid = secrets.token_hex(8)
         conn.execute(
             'insert into partner_applications (id, shop_name, address, area, contact_name, '
             'contact_phone, ssm, ssm_key, services) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)',
-            (secrets.token_hex(8), a.shopName, a.address, a.area, a.contactName, a.whatsapp,
+            (aid, a.shopName, a.address, a.area, a.contactName, a.whatsapp,
              a.ssm, rules.ssm_key(a.ssm), a.services))
+        if a.lat is not None:  # on its own: without a pin, the columns are not needed
+            conn.execute('update partner_applications set lat = %s, lon = %s where id = %s',
+                         (a.lat, a.lon, aid))
 
 
 def for_owner() -> list[dict]:

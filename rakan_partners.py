@@ -156,6 +156,15 @@ def save_details(pid: str, details: dict) -> None:
             changed_number(conn, row)
 
 
+def move(conn, pid: str, address: str, lat: float, lon: float, place: str) -> None:
+    """A new address, for the draft and the live card at once. Call with
+    one_at_a_time held: the new spot may be near a campus that is full."""
+    row = get(conn, pid)
+    versions = {v: Jsonb({**row[v], 'place': place}) for v in ('draft', 'live') if row[v]}
+    _check_room(conn, set_(conn, pid, address=address, lat=lat, lon=lon,
+                           address_checked_on=rules.today(), rev=row['rev'] + 1, **versions))
+
+
 def changed_number(conn, row: dict) -> None:
     """The number is the login. A link sent to the old one stops working."""
     conn.execute('delete from partner_links where partner_id = %s', (row['id'],))

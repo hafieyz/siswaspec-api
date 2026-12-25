@@ -168,7 +168,7 @@ def page(row: dict) -> dict:
         'closedFrom': row['closed_from'] if row['closed_to'] and row['closed_to'] >= day else None,
         'closedTo': row['closed_to'] if row['closed_to'] and row['closed_to'] >= day else None,
         'closedUntil': rules.closed_until(row, day),
-        'address': row['address'], 'loginPhone': row['contact_phone'],
+        'address': row['address'], 'lat': row['lat'], 'lon': row['lon'], 'loginPhone': row['contact_phone'],
         'plan': row['plan'], 'endsOn': row['ends_on'], 'endedOn': row['ended_on'],
         'requests': asked, 'taps': taps,
     }

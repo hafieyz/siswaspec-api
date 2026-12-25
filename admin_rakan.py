@@ -36,6 +36,8 @@ def rakan_errors():
         raise HTTPException(status_code=409, detail='listing taken')
     except login.NumberInUse:
         raise HTTPException(status_code=409, detail='number in use')
+    except requests.NotAnAddress:
+        raise HTTPException(status_code=422, detail='not an address request')
     except requests.AlreadyOpen:
         raise HTTPException(status_code=409, detail='already open')
     except partners.DatePassed:
@@ -87,6 +89,7 @@ class ApproveIn(BaseModel):
 
 def application_out(a: dict) -> dict:
     return {'id': a['id'], 'shopName': a['shop_name'], 'address': a['address'], 'area': a['area'],
+            'lat': a.get('lat'), 'lon': a.get('lon'),  # the shop's own pin
             'contactName': a['contact_name'], 'contactPhone': a['contact_phone'], 'ssm': a['ssm'],
             'services': a['services'], 'status': a['status'], 'reason': a['reason'],
             'repeat': a['repeat'], 'createdAt': iso_dt(a['created_at'])}
@@ -260,8 +263,21 @@ class RejectIn(BaseModel):
     reason: Optional[rules.text(300)]  # the shop sees it; none puts the changes back
 
 
+class PositionIn(BaseModel):
+    lat: rules.Lat
+    lon: rules.Lon
+    place: rules.text(80)  # the area students see
+
+
 class DecideIn(BaseModel):
     status: Literal['open', 'done', 'dismissed']
+    position: Optional[PositionIn] = None  # moves the shop to the address it asked for
+
+    @model_validator(mode='after')
+    def position_only_when_done(self):
+        if self.position and self.status != 'done':
+            raise ValueError('only a request that is done moves a shop')
+        return self
 
 
 @router.post('/partners/{pid}/link', status_code=201, dependencies=WRITE)
@@ -290,12 +306,14 @@ def reject_changes(request: Request, pid: str, body: RejectIn):
 def list_requests():
     return [{'id': r['id'], 'kind': r['kind'], 'value': r['value'], 'partnerId': r['partner_id'],
              'shopName': r['shop_name'], 'contactPhone': r['contact_phone'],
-             'address': r['address'], 'endsOn': r['ends_on'], 'createdAt': iso_dt(r['created_at'])}
+             'address': r['address'], 'place': r['place'],
+             'lat': r.get('lat'), 'lon': r.get('lon'), 'nowLat': r['now_lat'], 'nowLon': r['now_lon'],
+             'endsOn': r['ends_on'], 'createdAt': iso_dt(r['created_at'])}
             for r in requests.for_owner()]
 
 
 @router.post('/requests/{rid}', dependencies=WRITE)
 def decide_request(request: Request, rid: str, body: DecideIn):
-    pid = requests.decide(rid, body.status)
+    pid = requests.decide(rid, body.status, body.position and body.position.model_dump())
     note(request, 'partner-request', 'partner', pid, body.status)
     return {'status': body.status}
