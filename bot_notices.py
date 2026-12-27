@@ -22,6 +22,8 @@ ADMIN = 'https://siswaspecs.com/admin'
 KINDS = {'submission': 'ulasan', 'question': 'soalan', 'answer': 'jawapan'}
 BALANCE = ('tanya-down', 'balance-low', 'balance-very-low')
 LINE_MAX = 60
+ASKS = {'password': 'lupa kata laluan', 'address': 'mahu tukar alamat',
+        'number': 'mahu tukar nombor WhatsApp', 'continue': 'mahu sambung jadi rakan'}
 
 
 def now() -> datetime:  # tests replace this
@@ -100,6 +102,21 @@ def _applications(conn) -> list[dict]:
                         "where status = 'new' order by created_at, id limit 200").fetchall()
 
 
+def _requests(conn) -> list[dict]:
+    return conn.execute(
+        "select r.id, r.kind, coalesce(p.live->>'name', p.draft->>'name') as name "
+        'from partner_requests r join partners p on p.id = r.partner_id '
+        "where r.status = 'open' order by r.created_at, r.id limit 200").fetchall()
+
+
+def _changes(conn) -> list[dict]:
+    """Partner shops' pages that wait for the owner. Sent again is new again."""
+    return conn.execute(
+        "select id, coalesce(live->>'name', draft->>'name') as name, live is not null as live, "
+        'extract(epoch from sent_at)::bigint as sent from partners '
+        "where sent_at is not null and status <> 'ended' order by sent_at, id limit 200").fetchall()
+
+
 def _alerts(advisor: dict | None) -> tuple[list[dict], list[str]]:
     """(what is wrong, the alerts nobody can judge now)."""
     if advisor is None:
@@ -128,6 +145,8 @@ def current() -> dict:
     with db.pool().connection() as conn:
         posts = _panel(conn, 'bot posts', _posts) or []
         shops = _panel(conn, 'bot applications', _applications) or []
+        asks = _panel(conn, 'bot requests', _requests) or []
+        changes = _panel(conn, 'bot changes', _changes) or []
         advisor = _panel(conn, 'bot advisor', _advisor, at, today - timedelta(days=6), today)
     reported = [p for p in posts if p['status'] == 'approved']
     hidden = [p for p in posts if p['status'] == 'pending']
@@ -141,9 +160,17 @@ def current() -> dict:
     ] + [
         _notice(f"application:{a['id']}", 'Kedai baru mohon: '
                 f"{one_line(a['shop_name'])}, {one_line(a['area'])}.", 'today') for a in shops
+    ] + [
+        _notice(f"request:{r['id']}", f"{one_line(r['name'] or '')} {ASKS[r['kind']]}.", 'today')
+        for r in asks
+    ] + [
+        _notice(f"change:{c['id']}:{c['sent']}", f"{one_line(c['name'] or '')} hantar "
+                f"{'perubahan halaman' if c['live'] else 'halaman baharu'} untuk disemak.", 'today')
+        for c in changes
     ]
     waiting = [f'{len(rows)} {what}' for rows, what in (
         (reported, 'post dilaporkan'), (hidden, 'post disembunyikan oleh laporan'),
-        (shops, 'permohonan kedai')) if rows]
+        (shops, 'permohonan kedai'), (asks, 'permintaan rakan'),
+        (changes, 'halaman rakan untuk disemak')) if rows]
     return {'generatedAt': at.strftime('%Y-%m-%dT%H:%M:%SZ'), 'notices': notices,
             'unknown': unknown, 'waiting': ', '.join(waiting) or None}
