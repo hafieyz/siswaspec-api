@@ -4,6 +4,7 @@ import hashlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from psycopg.types.json import Jsonb
 
 import bot_notices
 import db
@@ -24,10 +25,12 @@ def run(sql, *args):
 def tables(monkeypatch):
     run('truncate admin_bot_key, advisor_balance, advisor_spend')
     run("delete from partner_applications where id like 'bot-%%'")
+    run("delete from partners where id like 'rk-b07%%'")  # and their requests
     monkeypatch.setattr(bot_notices, 'now', lambda: NOW)
     yield
     run('truncate admin_bot_key, advisor_balance, advisor_spend')
     run("delete from partner_applications where id like 'bot-%%'")
+    run("delete from partners where id like 'rk-b07%%'")  # and their requests
 
 
 def new_key(client):
@@ -45,6 +48,24 @@ def application(pid, name='Kedai Contoh', area='Kulim', status='new'):
         'contact_phone, ssm, ssm_key, services, status, decided_at) values '
         "(%s, %s, 'Jalan Rahsia', %s, 'Orang Rahsia', '60123456789', '99887766', '99887766', "
         "'{ssd}', %s, now())", pid, name, area, status)
+
+
+def partner(n, name='Kedai Rakan', live=False, sent=None):
+    pid = f'rk-b07{n:09d}'
+    card = Jsonb({'name': name, 'place': 'Kulim'})
+    run('insert into partners (id, contact_name, contact_phone, ssm, ssm_key, address, lat, lon, '
+        'agreed_on, ssm_checked_on, address_checked_on, status, draft, live, ends_on, sent_at) values '
+        "(%s, 'Orang Rahsia', '60123456789', '99887766', '99887766', 'Jalan Rahsia', 3.1, 101.7, "
+        "'2026-12-01', '2026-12-01', '2026-12-01', %s, %s, %s, %s, %s)", pid,
+        'published' if live else 'draft', card, card if live else None,
+        '2027-03-01' if live else None, sent)
+    return pid
+
+
+def request(rid, pid, kind, value=None, status='open'):
+    run('insert into partner_requests (id, partner_id, kind, value, status, decided_at) values '
+        "(%s, %s, %s, %s, %s, case when %s = 'open' then null else now() end)",
+        rid, pid, kind, value, status, status)
 
 
 def balance(amount=5.0, available=True, cap=3, minutes=5, ok=True):
@@ -189,6 +210,47 @@ def test_application_without_private_details(notices, posts):
         assert private not in str(out)
 
 
+def test_what_partner_shops_ask(notices):
+    pid = partner(1, 'Kedai Rakan [x](https://evil.example)', live=True)
+    request('b1', pid, 'password')
+    request('b2', pid, 'address', 'Jalan Rahsia 2')
+    request('b3', pid, 'number', '60111111111')
+    request('b4', pid, 'continue')
+    request('b5', partner(2), 'password', status='dismissed')
+    out = notices()
+    assert [(n['id'], n['text']) for n in ids(out, 'request:')] == [
+        (f'request:{rid}', f'Kedai Rakan x https evil example {what}. '
+                           'Buka admin: https://siswaspecs.com/admin#today')
+        for rid, what in (('b1', 'lupa kata laluan'), ('b2', 'mahu tukar alamat'),
+                          ('b3', 'mahu tukar nombor WhatsApp'), ('b4', 'mahu sambung jadi rakan'))]
+    assert '4 permintaan rakan' in out['waiting']
+    for private in ('Rahsia', '60123456789', '60111111111', '99887766'):
+        assert private not in str(out)
+
+
+def test_pages_partner_shops_send(notices):
+    at = datetime(2026, 12, 14, 5, 0, tzinfo=timezone.utc)
+    new, old = partner(1, 'Kedai Baharu', sent=at), partner(2, 'Kedai Lama', live=True, sent=at)
+    partner(3)
+    out = notices()
+    assert [(n['id'], n['text'].split(' Buka')[0]) for n in ids(out, 'change:')] == [
+        (f'change:{new}:{int(at.timestamp())}', 'Kedai Baharu hantar halaman baharu untuk disemak.'),
+        (f'change:{old}:{int(at.timestamp())}', 'Kedai Lama hantar perubahan halaman untuk disemak.')]
+    assert '2 halaman rakan untuk disemak' in out['waiting']
+    # Sent again after a reply: a new thing to check.
+    run('update partners set sent_at = %s where id = %s', at + timedelta(hours=1), old)
+    assert ids(notices(), 'change:')[1]['id'] != ids(out, 'change:')[1]['id']
+
+
+def test_partner_tables_missing(notices):
+    application('bot-1')
+    run('alter table partner_requests rename to pr_away')
+    try:
+        assert len(ids(notices(), 'application:bot-')) == 1
+    finally:
+        run('alter table pr_away rename to partner_requests')
+
+
 def test_post_text_and_names_never(notices, posts):
     sid = posts.submission()
     posts.report('submission', sid, 1)
@@ -254,9 +316,11 @@ def test_the_script_understands_the_reply(notices, posts):
     assert out == ['OpenBot sudah bersambung dengan SiswaSpecs.']
     posts.report('submission', posts.submission(), 1)
     application('bot-1')
+    request('b1', partner(1), 'password')
     balance(amount=0, available=False, minutes=1)
     state, out = script.step(state, NOW, 200, notices(), None)
     assert out == ['Tanya tak berfungsi. Semak akaun DeepSeek.',
                    '1 ulasan dilaporkan. Buka admin: https://siswaspecs.com/admin#today',
-                   'Kedai baru mohon: Kedai Contoh, Kulim. Buka admin: https://siswaspecs.com/admin#today']
+                   'Kedai baru mohon: Kedai Contoh, Kulim. Buka admin: https://siswaspecs.com/admin#today',
+                   'Kedai Rakan lupa kata laluan. Buka admin: https://siswaspecs.com/admin#today']
     assert script.step(state, NOW, 200, notices(), None)[1] == []

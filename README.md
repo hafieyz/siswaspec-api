@@ -220,8 +220,9 @@ owner connection: DeepSeek balance, chats, shop taps. Until the advisor's
 ### Notices for the owner's assistant (OpenBot)
 
 `GET /bot-api/notices` with `Authorization: Bearer KEY` says what needs the owner
-now: reported and hidden posts, new shop applications, and trouble with Tanya. It
-only reads, and the key opens nothing else. It never sends a person's name, a
+now: reported and hidden posts, new shop applications, what partner shops ask for
+(a password link, a new address or number, going on) or send to be checked, and
+trouble with Tanya. It only reads, and the key opens nothing else. It never sends a person's name, a
 phone number or the text of a post.
 
 - The owner makes the key in the admin (Numbers, "OpenBot"). It is shown once; the
