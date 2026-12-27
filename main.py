@@ -38,6 +38,7 @@ import admin
 import admin_rakan
 import bot_notices
 import db
+import partner_badge
 import photo_image
 import photo_store
 import photos
@@ -82,7 +83,15 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title='SiswaSpecs API', version='1.0.0', lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+def too_many(request: Request, exc: RateLimitExceeded):
+    if request.url.path == '/lencana':
+        return partner_badge.nothing(429)
+    return _rate_limit_exceeded_handler(request, exc)
+
+
+app.add_exception_handler(RateLimitExceeded, too_many)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
@@ -643,6 +652,19 @@ def get_partner_photo(request: Request, partner_id: str, photo_id: str,
         raise HTTPException(status_code=404, detail='photo not found')
     return RedirectResponse(url, status_code=302,
                             headers={'Cache-Control': 'private, max-age=300'})
+
+
+# Visitors of shops' websites reach this through the site's forward, so many can
+# look like one address: the roomy limit of the photos, in a count of its own.
+@app.get('/lencana')
+@limiter.shared_limit(PHOTO_READ_LIMIT, scope='badge')
+def get_partner_badge(request: Request, kedai: str = '', saiz: str = '', bahasa: str = '',
+                      warna: str = ''):
+    try:
+        return partner_badge.show(kedai, saiz, bahasa, warna)
+    except (psycopg.Error, PoolTimeout):
+        log.exception('rakan: the badge could not be read')
+        return partner_badge.nothing(503)
 
 
 async def keep_card_photo(request: Request, add, partner_id: str, label: str) -> dict:

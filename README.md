@@ -35,6 +35,7 @@ check working unchanged.
 | POST | `/api/shops/{id}/tap/{kind}` | none, rate-limited; adds one to that shop's total for the day, keeps nothing about the visitor. `directions` and `phone` for every shop; `whatsapp`, `open` and `code` count only for a live partner |
 | POST | `/api/partner-applications` | none, rate-limited; the form on Jadi Rakan |
 | GET | `/api/partners` | none; live partner cards only |
+| GET | `/lencana?kedai={id}` | none, rate-limited; the badge for a live partner's own website, empty for any other |
 | GET, POST | `/rakan-api/*` | a partner shop's own login, its own page only |
 | GET | `/api/partners/{id}/photo/{photo}?size=card\|full` | none; photos on a live card only |
 | POST | `/api/qa/answers/{id}/report` | none, rate-limited |
@@ -249,6 +250,9 @@ its card shows once the owner publishes it. Design: the site repo,
   No route takes a shop id: the shop is always the one that is logged in.
 - `rakan_shop.py`: hours, phone and closing dates go live at once; name, prices,
   photos and the offer wait in `draft` until the owner publishes or rejects.
+- `partner_badge.py`: the small page behind the badge code a shop puts on its
+  own website. The site forwards `/lencana` to it. Its fonts come from the site,
+  so it looks right only there.
 - `rakan_requests.py`: what a shop asks the owner to do. A request alone changes
   nothing.
 - A shop marks its position in the form and in an address request. It is only a
