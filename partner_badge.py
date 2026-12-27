@@ -62,10 +62,12 @@ a:hover .gold::before{animation:again 1.2s cubic-bezier(.22,1,.36,1)}
 @keyframes again{from{transform:translateX(-55%)}to{transform:translateX(55%)}}}
 """
 
+# No frame-ancestors: any page may show the badge. "*" would block a file on a
+# computer and the sandboxed previews of website builders.
 HEADERS = {
     'Content-Security-Policy': (
         "default-src 'none'; style-src 'sha256-%s'; font-src 'self'; form-action 'none'; "
-        "base-uri 'none'; frame-ancestors *"
+        "base-uri 'none'"
         % base64.b64encode(hashlib.sha256(STYLE.encode()).digest()).decode()),
     'Cross-Origin-Resource-Policy': 'cross-origin',
     'Referrer-Policy': 'no-referrer',
