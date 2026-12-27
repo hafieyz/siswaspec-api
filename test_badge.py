@@ -111,7 +111,10 @@ def check_rules(r):
     style = re.search(r'<style>(.*?)</style>', r.text, re.S).group(1)
     digest = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
     assert f"'sha256-{digest}'" in csp and "default-src 'none'" in csp
-    assert 'unsafe' not in csp and 'script-src' not in csp and 'frame-ancestors *' in csp
+    assert 'unsafe' not in csp and 'script-src' not in csp
+    # Not even "frame-ancestors *": that blocks a file on a computer and the
+    # sandboxed previews of website builders.
+    assert 'frame-ancestors' not in csp
     assert 'x-frame-options' not in r.headers and 'set-cookie' not in r.headers
     assert r.headers['x-robots-tag'] == 'noindex' and '<script' not in r.text
 
