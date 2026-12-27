@@ -13,6 +13,7 @@
     the row stays and the daily tidy-up tries again.
 """
 import logging
+import re
 import secrets
 import threading
 from datetime import date, timedelta
@@ -335,15 +336,23 @@ def photo_url(pid: str, photo_id: str, size: str) -> str | None:
     """A short-lived link, only for a photo on a live card."""
     if not photo_store.enabled():
         return None
-    with db.pool().connection() as conn:
-        row = conn.execute('select * from partners where id = %s', (pid,)).fetchone()
-    if (row is None or not rules.is_live(row, rules.today())
-            or photo_id not in [p['id'] for p in row['live']['photos']]):
+    card = live_card(pid)
+    if card is None or photo_id not in [p['id'] for p in card['photos']]:
         return None
     return photo_store.signed_url(keys(photo_id)[size])
 
 
 # ------------------------------------------------------------------ reading ---
+def live_card(pid: str) -> dict | None:
+    """What students see of one shop, or None when it is not live."""
+    if not re.fullmatch(r'rk-[0-9a-f]{12}', pid):
+        return None
+    day = rules.today()
+    with db.pool().connection() as conn:
+        row = conn.execute('select * from partners where id = %s', (pid,)).fetchone()
+    return rules.public_card(row, day) if row and rules.is_live(row, day) else None
+
+
 def cards() -> dict:
     day = rules.today()
     with db.pool().connection() as conn:
