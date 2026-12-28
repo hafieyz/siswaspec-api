@@ -1,6 +1,9 @@
 """What a shop asks the owner to do: a new password link, a change of address
 or WhatsApp number, or going on after the end date.
 
+An "address" request with a reach is from a shop that has no premises, or closes
+them: its value is the area it serves.
+
 One open request of each kind per shop; asking again changes nothing. A request
 alone never changes anything: only the owner's answer does.
 """
@@ -26,13 +29,15 @@ class AlreadyOpen(Exception): pass
 class NotAnAddress(Exception): pass
 
 
-def add(pid: str, kind: str, value: str | None = None,
-        lat: float | None = None, lon: float | None = None) -> None:
+def add(pid: str, kind: str, value: str | None = None, lat: float | None = None,
+        lon: float | None = None, reach: dict | None = None) -> None:
     with db.pool().connection() as conn:
         rid = _add(conn, pid, kind, value)
         if rid and lat is not None:  # on its own: without a pin, the columns are not needed
             conn.execute('update partner_requests set lat = %s, lon = %s where id = %s',
                          (lat, lon, rid))
+        if rid and reach:
+            conn.execute('update partner_requests set reach = %s where id = %s', (Jsonb(reach), rid))
 
 
 def _add(conn, pid: str, kind: str, value: str | None) -> str | None:
@@ -69,14 +74,16 @@ def for_owner() -> list[dict]:
         return conn.execute(
             "select r.*, coalesce(p.live->>'name', p.draft->>'name') as shop_name, "
             "coalesce(p.live->>'place', p.draft->>'place') as place, "
-            'p.contact_phone, p.address, p.ends_on, p.lat as now_lat, p.lon as now_lon from partner_requests r '
+            'p.contact_phone, p.address, p.ends_on, p.lat as now_lat, p.lon as now_lon, '
+            'p.reach as now_reach from partner_requests r '
             "join partners p on p.id = r.partner_id where r.status = 'open' "
             'order by r.created_at, r.id').fetchall()
 
 
 def decide(rid: str, status: str, position: dict | None = None) -> str:
     """Done, dismissed, or open again (undo). Done on a number changes it; done
-    on an address moves the shop when the owner gives lat, lon and place.
+    on an address moves the shop when the owner gives place, with lat and lon or
+    with campuses, whichever the shop asked for.
     Returns the partner's id."""
     with db.pool().connection() as conn:
         partners.one_at_a_time(conn)
@@ -88,7 +95,10 @@ def decide(rid: str, status: str, position: dict | None = None) -> str:
         if position:
             if r['kind'] != 'address':
                 raise NotAnAddress
-            partners.move(conn, r['partner_id'], r['value'], **position)
+            reach = partners.decided(r.get('reach'), position['campuses'])
+            where = {'reach': reach} if reach else {
+                'address': r['value'], 'lat': position['lat'], 'lon': position['lon']}
+            partners.move(conn, r['partner_id'], position['place'], **where)
         if status == 'done' and r['kind'] == 'number':
             _change_number(conn, r['partner_id'], r['value'])
         try:

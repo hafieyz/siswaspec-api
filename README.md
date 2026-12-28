@@ -133,6 +133,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-26_rakan_login.sql` | Adds the partner shops' login, waiting changes, requests and closing dates. The shop routes answer 503 until it has been run |
 | `2026-12-26_shop_pin.sql` | Adds the map position to partner applications and address requests. Without it, one that has a position gets 503; the rest works |
 | `2026-12-25_rakan_partners.sql` | Adds partner applications, partners and their photos, and the admin log actions for them. The partner routes answer 503 until it has been run |
+| `2026-12-28_rakan_no_shop.sql` | Lets a partner shop have no premises: `reach` takes the place of the address and the position. Until it has run, students and shops see no change, but the owner's Rakan changes and requests answer 503 |
 | `2026-12-28_bot_key.sql` | Adds the table for OpenBot's key and two admin log actions. The bot routes answer 503 until it has been run |
 
 ## Reported posts
@@ -244,7 +245,8 @@ its card shows once the owner publishes it. Design: the site repo,
 - `rakan_applications.py`: applications. A repeated phone or SSM number is
   marked for the owner; the sender always gets the same answer.
 - `rakan_partners.py`: `draft` is edited, `live` is public, and only publishing
-  copies one to the other. At most 5 partners within 10 km of a campus.
+  copies one to the other. At most 5 partners for each campus: shops within
+  10 km of it, and shops without premises that named it.
 - `admin_rakan.py`: the owner's routes.
 - `rakan_login.py`: one-time link, password and session of a shop. `rakan_api.py`
   has its routes under `/rakan-api`, which the site forwards like `/admin-api`.
@@ -258,6 +260,10 @@ its card shows once the owner publishes it. Design: the site repo,
   nothing.
 - A shop marks its position in the form and in an address request. It is only a
   suggestion: approving, or `position` in the answer to a request, decides it.
+- A shop without premises (it comes to the student or meets on campus) has
+  `reach` instead of an address and a position: its ways to serve and 1 to 5
+  campuses. The owner decides the campuses. Its card has no position, and the
+  address on its SSM certificate is never sent to or kept by this API.
 - `campuses.json` is a copy of the site's `data/campuses.json`. Update both.
 - Contact name and number, SSM number, address, notes and payment details are
   never in a public answer. The WhatsApp number on the card is a separate field

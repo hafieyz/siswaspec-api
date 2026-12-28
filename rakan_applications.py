@@ -5,6 +5,8 @@ number: only the owner is told, so the form can't show who has applied.
 """
 import secrets
 
+from psycopg.types.json import Jsonb
+
 import db
 import rakan_rules as rules
 
@@ -24,14 +26,16 @@ def add(a: rules.ApplicationIn) -> None:
         if n >= WAITING_MAX:
             raise Paused
         aid = secrets.token_hex(8)
-        conn.execute(
-            'insert into partner_applications (id, shop_name, address, area, contact_name, '
-            'contact_phone, ssm, ssm_key, services) values (%s, %s, %s, %s, %s, %s, %s, %s, %s)',
-            (aid, a.shopName, a.address, a.area, a.contactName, a.whatsapp,
-             a.ssm, rules.ssm_key(a.ssm), a.services))
-        if a.lat is not None:  # on its own: without a pin, the columns are not needed
-            conn.execute('update partner_applications set lat = %s, lon = %s where id = %s',
-                         (a.lat, a.lon, aid))
+        row = {'id': aid, 'shop_name': a.shopName, 'address': a.address, 'area': a.area,
+               'contact_name': a.contactName, 'contact_phone': a.whatsapp, 'ssm': a.ssm,
+               'ssm_key': rules.ssm_key(a.ssm), 'services': a.services}
+        # Only when given: without them, their columns are not needed.
+        if a.lat is not None:
+            row |= {'lat': a.lat, 'lon': a.lon}
+        if a.reach:
+            row['reach'] = Jsonb(a.reach.model_dump())
+        conn.execute(f"insert into partner_applications ({', '.join(row)}) "
+                     f"values ({', '.join(f'%({k})s' for k in row)})", row)
 
 
 def for_owner() -> list[dict]:

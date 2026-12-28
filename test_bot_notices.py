@@ -210,6 +210,15 @@ def test_application_without_private_details(notices, posts):
         assert private not in str(out)
 
 
+def test_an_application_without_premises_says_so(notices):
+    run("insert into partner_applications (id, shop_name, reach, area, contact_name, contact_phone, "
+        "ssm, ssm_key, services) values ('bot-1', 'Servis Contoh', %s, 'Kulim', 'Orang Rahsia', "
+        "'60123456789', '99887766', '99887766', '{ssd}')",
+        Jsonb({'ways': ['visit'], 'campuses': ['uptm'], 'other': None}))
+    [n] = ids(notices(), 'application:bot-')
+    assert n['text'].startswith('Kedai baru mohon: Servis Contoh, Kulim. Tiada kedai fizikal. Buka')
+
+
 def test_what_partner_shops_ask(notices):
     pid = partner(1, 'Kedai Rakan [x](https://evil.example)', live=True)
     request('b1', pid, 'password')

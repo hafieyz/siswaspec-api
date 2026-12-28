@@ -98,7 +98,8 @@ def _posts(conn) -> list[dict]:
 
 
 def _applications(conn) -> list[dict]:
-    return conn.execute("select id, shop_name, area from partner_applications "
+    return conn.execute("select id, shop_name, area, reach is not null as no_shop "
+                        "from partner_applications "
                         "where status = 'new' order by created_at, id limit 200").fetchall()
 
 
@@ -159,7 +160,8 @@ def current() -> dict:
                 f"1 {KINDS[p['kind']]} dilaporkan.", 'today') for p in reported
     ] + [
         _notice(f"application:{a['id']}", 'Kedai baru mohon: '
-                f"{one_line(a['shop_name'])}, {one_line(a['area'])}.", 'today') for a in shops
+                f"{one_line(a['shop_name'])}, {one_line(a['area'])}."
+                f"{' Tiada kedai fizikal.' if a['no_shop'] else ''}", 'today') for a in shops
     ] + [
         _notice(f"request:{r['id']}", f"{one_line(r['name'] or '')} {ASKS[r['kind']]}.", 'today')
         for r in asks
