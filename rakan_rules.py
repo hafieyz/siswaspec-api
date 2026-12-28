@@ -19,6 +19,7 @@ from pydantic import (AfterValidator, BaseModel, BeforeValidator, ConfigDict, Fi
 MYT = timezone(timedelta(hours=8))  # Malaysia has no daylight saving
 NEAR_KM = 10
 MOST_PER_CAMPUS = 5
+MOST_CAMPUSES = 5        # one shop without premises can name
 FREE_MONTHS = 3
 EXTRA_DAYS = 7           # a card stays this long after its end date
 PRICES_CHECK_MONTHS = 3  # the owner is reminded
@@ -32,6 +33,7 @@ SHOP_ID = r'^[a-z0-9][a-z0-9-]{1,59}$'
 
 # A copy of the site's data/campuses.json. Update both together.
 CAMPUSES = json.loads((Path(__file__).parent / 'campuses.json').read_text())['campuses']
+CampusId = Literal[tuple(c['id'] for c in CAMPUSES)]
 
 
 # -------------------------------------------------------------------- text ---
@@ -115,23 +117,63 @@ class Pin(BaseModel):
         return self
 
 
+def once_each(v: list) -> list:
+    if len(set(v)) != len(v):
+        raise ValueError('something is listed twice')
+    return v
+
+
+Campuses = Annotated[list[CampusId], Field(min_length=1, max_length=MOST_CAMPUSES),
+                     AfterValidator(once_each)]
+
+
+class Reach(Strict):
+    """A shop without premises: how it serves students, and at which campuses."""
+    ways: Annotated[list[Literal['visit', 'campus', 'post']], Field(max_length=3),
+                    AfterValidator(once_each)]
+    campuses: Campuses
+
+    @model_validator(mode='after')
+    def meets_the_student(self):
+        if not {'visit', 'campus'} & set(self.ways):
+            raise ValueError('by post alone is not enough')
+        return self
+
+
+class ReachAsked(Reach):
+    """The same in a form. other: a campus that is not on our list, as typed."""
+    campuses: Annotated[list[CampusId], Field(max_length=MOST_CAMPUSES), AfterValidator(once_each)]
+    other: Optional[text(80)] = None
+
+    @model_validator(mode='after')
+    def somewhere(self):
+        if not self.campuses and self.other is None:
+            raise ValueError('no campus')
+        return self
+
+
 class ApplicationIn(Pin):
+    """A shop with premises gives its address, one without gives its reach."""
     website: str = Field('', max_length=200)  # honeypot: people never see it
 
     shopName: text(80)
-    address: text(300)
+    address: Optional[text(300)] = None
+    reach: Optional[ReachAsked] = None
     area: text(80)
     contactName: text(80)
     whatsapp: Mobile
     ssm: Ssm
-    services: list[ServiceKey] = Field(min_length=1, max_length=len(SERVICES))
+    services: Annotated[list[ServiceKey], Field(min_length=1, max_length=len(SERVICES)),
+                        AfterValidator(once_each)]
     agreeRules: Literal[True]
     agreeStore: Literal[True]
 
     @model_validator(mode='after')
-    def once_each(self):
-        if len(set(self.services)) != len(self.services):
-            raise ValueError('a service is repeated')
+    def one_kind_of_place(self):
+        if (self.address is None) == (self.reach is None):
+            raise ValueError('an address or a reach')
+        if self.reach and self.lat is not None:
+            raise ValueError('a position only goes with an address')
         return self
 
 
@@ -168,10 +210,9 @@ class ShopPart(Strict):
     photos: list[Photo] = Field([], max_length=5)  # the first is the cover
 
     @model_validator(mode='after')
-    def once_each(self):
-        for names in ([s.key for s in self.services], [p.id for p in self.photos]):
-            if len(set(names)) != len(names):
-                raise ValueError('something is listed twice')
+    def no_repeats(self):
+        once_each([s.key for s in self.services])
+        once_each([p.id for p in self.photos])
         return self
 
 
@@ -219,6 +260,14 @@ def campuses_near(lat: float, lon: float) -> list[dict]:
     return [c for c in CAMPUSES if km(lat, lon, c['lat'], c['lon']) <= NEAR_KM]
 
 
+def campuses_of(row: dict) -> list[str]:
+    """Where a partner takes one of the places: the campuses it named, or the
+    ones near its premises. .get(): see closed_until."""
+    if row.get('reach'):
+        return row['reach']['campuses']
+    return [c['id'] for c in campuses_near(row['lat'], row['lon'])]
+
+
 # ------------------------------------------------------------- what is live ---
 def is_live(row: dict, day: date) -> bool:
     return (row['status'] == 'published' and row['live'] is not None
@@ -244,6 +293,7 @@ def public_card(row: dict, day: date) -> dict:
     old = on is not None and day > add_months(on, PRICES_HIDE_MONTHS)
     return {
         'id': row['id'], 'shopId': row['shop_id'], 'lat': row['lat'], 'lon': row['lon'],
+        'reach': row.get('reach'),  # only for a shop without premises
         **{k: live[k] for k in ('name', 'place', 'hours', 'phone', 'whatsapp', 'offer', 'photos')},
         'services': [{'key': s['key'], 'priceRm': None if old else s['priceRm']}
                      for s in live['services']],

@@ -44,6 +44,7 @@ class DatePassed(Exception): pass
 class NotEnded(Exception): pass
 class TooMany(Exception): pass
 class UnknownPhoto(Exception): pass
+class WrongPlace(Exception): pass  # premises for a shop without any, or the other way
 
 
 class NotReady(Exception):
@@ -79,24 +80,27 @@ def one_at_a_time(conn) -> None:
 
 
 def _check_room(conn, row: dict, count_drafts: bool = False) -> None:
-    """Full when a campus near this shop would have more than its share."""
+    """Full when a campus this shop serves would have more than its share."""
     day = rules.today()
 
     def holds(r):
         return rules.is_live(r, day) or (count_drafts and r['status'] == 'draft')
     if not holds(row):
         return
-    others = [r for r in conn.execute("select * from partners where status <> 'ended' and id <> %s",
-                                      (row['id'],)).fetchall() if holds(r)]
-    for campus in rules.campuses_near(row['lat'], row['lon']):
-        near = sum(rules.km(r['lat'], r['lon'], campus['lat'], campus['lon']) <= rules.NEAR_KM
-                   for r in others)
-        if near >= rules.MOST_PER_CAMPUS:
+    others = [rules.campuses_of(r) for r in conn.execute(
+        "select * from partners where status <> 'ended' and id <> %s", (row['id'],)).fetchall()
+        if holds(r)]
+    for campus in rules.campuses_of(row):
+        if sum(campus in served for served in others) >= rules.MOST_PER_CAMPUS:
             raise Full
 
 
 def _tap_id(row: dict) -> str:
     return row['shop_id'] or row['id']
+
+
+def _json(reach: dict | None) -> Jsonb | None:
+    return Jsonb(reach) if reach else None
 
 
 # ----------------------------------------------------------- make and change ---
@@ -106,20 +110,22 @@ def _insert(conn, d: dict, draft: dict, agreed_on: date) -> str:
     try:
         row = conn.execute(
             'insert into partners (id, shop_id, contact_name, contact_phone, ssm, ssm_key, '
-            'address, lat, lon, notes, agreed_on, ssm_checked_on, address_checked_on, draft) '
-            'values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *',
+            'address, lat, lon, reach, notes, agreed_on, ssm_checked_on, address_checked_on, draft) '
+            'values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *',
             (pid, d['shop_id'], d['contact_name'], d['contact_phone'], d['ssm'],
-             rules.ssm_key(d['ssm']), d['address'], d['lat'], d['lon'], d.get('notes', ''),
-             agreed_on, day, day, Jsonb(draft))).fetchone()
+             rules.ssm_key(d['ssm']), d['address'], d['lat'], d['lon'], _json(d['reach']),
+             d.get('notes', ''), agreed_on, day, day, Jsonb(draft))).fetchone()
     except UniqueViolation:
         raise Taken
     _check_room(conn, row, count_drafts=True)
     return pid
 
 
-def approve(app_id: str, shop_id: str | None, lat: float, lon: float) -> str:
+def approve(app_id: str, shop_id: str | None, lat: float | None, lon: float | None,
+            campuses: list[str] | None) -> str:
     """Turn an application into a draft partner. The application is deleted:
-    everything worth keeping has moved."""
+    everything worth keeping has moved. The owner decides the position, or the
+    campuses of a shop without premises."""
     with db.pool().connection() as conn:
         one_at_a_time(conn)
         a = conn.execute(
@@ -127,11 +133,19 @@ def approve(app_id: str, shop_id: str | None, lat: float, lon: float) -> str:
             "(created_at at time zone 'Asia/Kuala_Lumpur')::date as sent_on", (app_id,)).fetchone()
         if a is None:
             raise NotFound
+        reach = decided(a.get('reach'), campuses)
         draft = rules.Content(
             name=a['shop_name'], place=a['area'], whatsapp=a['contact_phone'],
             services=[{'key': k} for k in a['services'][:6]])
-        return _insert(conn, {**a, 'shop_id': shop_id, 'lat': lat, 'lon': lon},
+        return _insert(conn, {**a, 'shop_id': shop_id, 'lat': lat, 'lon': lon, 'reach': reach},
                        draft.model_dump(mode='json'), a['sent_on'])
+
+
+def decided(asked: dict | None, campuses: list[str] | None) -> dict | None:
+    """The reach the owner approves: the shop's ways, at the owner's campuses."""
+    if bool(asked) != bool(campuses):
+        raise WrongPlace
+    return {'ways': asked['ways'], 'campuses': campuses} if asked else None
 
 
 def create(details: dict, agreed_on: date) -> str:
@@ -151,19 +165,25 @@ def save_details(pid: str, details: dict) -> None:
             checked['ssm_checked_on'] = day
         if any(details[k] != old[k] for k in ('address', 'lat', 'lon')):
             checked['address_checked_on'] = day
-        row = set_(conn, pid, **details, ssm_key=rules.ssm_key(details['ssm']), **checked)
+        row = set_(conn, pid, **{**details, 'reach': _json(details['reach'])},
+                   ssm_key=rules.ssm_key(details['ssm']), **checked)
         _check_room(conn, row)
         if details['contact_phone'] != old['contact_phone']:
             changed_number(conn, row)
 
 
-def move(conn, pid: str, address: str, lat: float, lon: float, place: str) -> None:
-    """A new address, for the draft and the live card at once. Call with
-    one_at_a_time held: the new spot may be near a campus that is full."""
+def move(conn, pid: str, place: str, address: str | None = None, lat: float | None = None,
+         lon: float | None = None, reach: dict | None = None) -> None:
+    """A new address, or a new reach, for the draft and the live card at once.
+    Call with one_at_a_time held: a campus it now serves may be full."""
     row = get(conn, pid)
-    versions = {v: Jsonb({**row[v], 'place': place}) for v in ('draft', 'live') if row[v]}
-    _check_room(conn, set_(conn, pid, address=address, lat=lat, lon=lon,
-                           address_checked_on=rules.today(), rev=row['rev'] + 1, **versions))
+    values = {v: Jsonb({**row[v], 'place': place}) for v in ('draft', 'live') if row[v]}
+    if reach:
+        values['shop_id'] = None  # its listing on the map is a shop it no longer has
+    if address or row['address']:  # only other campuses: no address was checked
+        values['address_checked_on'] = rules.today()
+    _check_room(conn, set_(conn, pid, address=address, lat=lat, lon=lon, reach=_json(reach),
+                           rev=row['rev'] + 1, **values))
 
 
 def changed_number(conn, row: dict) -> None:

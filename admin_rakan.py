@@ -40,6 +40,8 @@ def rakan_errors():
         raise HTTPException(status_code=422, detail='not an address request')
     except requests.AlreadyOpen:
         raise HTTPException(status_code=409, detail='already open')
+    except partners.WrongPlace:
+        raise HTTPException(status_code=422, detail='wrong kind of place')
     except partners.DatePassed:
         raise HTTPException(status_code=409, detail='end date passed')
     except partners.NotEnded:
@@ -79,17 +81,33 @@ class StatusIn(BaseModel):
         return self
 
 
-class ApproveIn(BaseModel):
+class Place(rules.Pin):
+    """Where the owner puts a shop: a position, or campuses when it has no premises."""
+    campuses: Optional[rules.Campuses] = None
+
+    @model_validator(mode='after')
+    def one_kind_of_place(self):
+        if (self.lat is None) == (self.campuses is None):
+            raise ValueError('a position or campuses')
+        return self
+
+
+class ApproveIn(Place):
     ssmChecked: Literal[True]
-    addressChecked: Literal[True]
+    addressChecked: Literal[True]  # of the shop, or the one on the SSM certificate
     shopId: Optional[str] = Field(None, pattern=rules.SHOP_ID)
-    lat: rules.Lat
-    lon: rules.Lon
+
+    @model_validator(mode='after')
+    def listing_only_with_premises(self):
+        if self.campuses and self.shopId:
+            raise ValueError('a shop without premises has no listing')
+        return self
 
 
 def application_out(a: dict) -> dict:
     return {'id': a['id'], 'shopName': a['shop_name'], 'address': a['address'], 'area': a['area'],
             'lat': a.get('lat'), 'lon': a.get('lon'),  # the shop's own pin
+            'reach': a.get('reach'),  # instead of an address
             'contactName': a['contact_name'], 'contactPhone': a['contact_phone'], 'ssm': a['ssm'],
             'services': a['services'], 'status': a['status'], 'reason': a['reason'],
             'repeat': a['repeat'], 'createdAt': iso_dt(a['created_at'])}
@@ -113,7 +131,7 @@ def application_status(request: Request, app_id: str, body: StatusIn):
 
 @router.post('/applications/{app_id}/approve', status_code=201, dependencies=WRITE)
 def approve_application(request: Request, app_id: str, body: ApproveIn):
-    pid = partners.approve(app_id, body.shopId, body.lat, body.lon)
+    pid = partners.approve(app_id, body.shopId, body.lat, body.lon, body.campuses)
     note(request, 'application-approve', 'partner', pid)
     return {'id': pid}
 
@@ -130,20 +148,30 @@ def delete_application(request: Request, app_id: str):
 Day = Annotated[date, AfterValidator(rules.not_future)]
 
 
-class DetailsIn(BaseModel):
+class DetailsIn(rules.Pin):
+    """An address and a position, or a reach for a shop without premises."""
     contactName: rules.text(80)
     contactPhone: rules.Mobile
     ssm: rules.Ssm
-    address: rules.text(300)
-    lat: rules.Lat
-    lon: rules.Lon
+    address: Optional[rules.text(300)] = None
+    reach: Optional[rules.Reach] = None
     shopId: Optional[str] = Field(None, pattern=rules.SHOP_ID)
     notes: Annotated[str, BeforeValidator(rules.tidy), Field(max_length=500)] = ''
+
+    @model_validator(mode='after')
+    def one_kind_of_place(self):
+        premises = [self.address is not None, self.lat is not None]
+        if any(premises) if self.reach else not all(premises):
+            raise ValueError('an address and a position, or a reach')
+        if self.reach and self.shopId:
+            raise ValueError('a shop without premises has no listing')
+        return self
 
     def columns(self) -> dict:
         return {'contact_name': self.contactName, 'contact_phone': self.contactPhone,
                 'ssm': self.ssm, 'address': self.address, 'lat': self.lat, 'lon': self.lon,
-                'shop_id': self.shopId, 'notes': self.notes}
+                'reach': self.reach and self.reach.model_dump(), 'shop_id': self.shopId,
+                'notes': self.notes}
 
 
 class CreateIn(DetailsIn):
@@ -181,7 +209,8 @@ def partner_out(r: dict, taps: dict) -> dict:
     return {
         'id': r['id'], 'shopId': r['shop_id'], 'state': partners.state(r), 'rev': r['rev'],
         'contactName': r['contact_name'], 'contactPhone': r['contact_phone'], 'ssm': r['ssm'],
-        'address': r['address'], 'lat': r['lat'], 'lon': r['lon'], 'notes': r['notes'],
+        'address': r['address'], 'lat': r['lat'], 'lon': r['lon'], 'reach': r.get('reach'),
+        'notes': r['notes'],
         'agreedOn': r['agreed_on'], 'ssmCheckedOn': r['ssm_checked_on'],
         'addressCheckedOn': r['address_checked_on'],
         'plan': r['plan'], 'amountRm': r['amount_rm'], 'paidOn': r['paid_on'],
@@ -263,9 +292,7 @@ class RejectIn(BaseModel):
     reason: Optional[rules.text(300)]  # the shop sees it; none puts the changes back
 
 
-class PositionIn(BaseModel):
-    lat: rules.Lat
-    lon: rules.Lon
+class PositionIn(Place):
     place: rules.text(80)  # the area students see
 
 
@@ -308,6 +335,7 @@ def list_requests():
              'shopName': r['shop_name'], 'contactPhone': r['contact_phone'],
              'address': r['address'], 'place': r['place'],
              'lat': r.get('lat'), 'lon': r.get('lon'), 'nowLat': r['now_lat'], 'nowLon': r['now_lon'],
+             'reach': r.get('reach'), 'nowReach': r['now_reach'],
              'endsOn': r['ends_on'], 'createdAt': iso_dt(r['created_at'])}
             for r in requests.for_owner()]
 

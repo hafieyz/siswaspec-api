@@ -215,13 +215,17 @@ class RequestIn(rules.Pin):
     kind: Literal['address', 'number', 'continue']
     address: Optional[rules.text(300)] = None
     phone: Optional[rules.Mobile] = None
+    # Instead of an address, from a shop that has no premises (any more):
+    reach: Optional[rules.ReachAsked] = None
+    area: Optional[rules.text(80)] = None
 
     @model_validator(mode='after')
     def has_its_value(self):
-        if ((self.kind == 'address') != (self.address is not None)
-                or (self.kind == 'number') != (self.phone is not None)):
-            raise ValueError('an address or a number, for its own kind only')
-        if self.lat is not None and self.kind != 'address':
+        given = [k for k in ('address', 'phone', 'reach', 'area') if getattr(self, k) is not None]
+        if given not in {'address': (['address'], ['reach', 'area']), 'number': (['phone'],),
+                         'continue': ([],)}[self.kind]:
+            raise ValueError('an address, a reach and its area, or a number, for its own kind only')
+        if self.lat is not None and self.address is None:
             raise ValueError('a position only goes with an address')
         return self
 
@@ -275,5 +279,6 @@ def discard(row: Shop, body: RevIn):
 def ask(row: Shop, body: RequestIn):
     if body.kind != 'continue' and not shop.can_edit(row):
         raise shop.Ended
-    requests.add(row['id'], body.kind, body.address or body.phone, body.lat, body.lon)
+    requests.add(row['id'], body.kind, body.address or body.area or body.phone, body.lat, body.lon,
+                 body.reach and body.reach.model_dump())
     return {'accepted': True}
