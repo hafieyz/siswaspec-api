@@ -98,6 +98,7 @@ a change to the hot read path.
 | `SISWASPEC_RAKAN_FORGOT_LIMIT` | forgotten passwords per visitor, default `3/minute;10/day` |
 | `SISWASPEC_RAKAN_WRITE_LIMIT` | changes a partner shop makes, per visitor, default `60/minute` |
 | `SISWASPEC_RAKAN_PHOTO_LIMIT` | partner shop photos per visitor, default `10/minute;60/day` |
+| `SISWASPEC_RAKAN_CERTIFICATE_LIMIT` | SSM certificates a partner shop sends, per visitor, default `5/minute;20/day` |
 | `SISWASPEC_GLOBAL_APPLY_LIMIT` | partner applications, all visitors together, default `20/minute` |
 
 `docs_url`, `redoc_url` and `openapi_url` are disabled — no schema surface for
@@ -135,6 +136,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-25_rakan_partners.sql` | Adds partner applications, partners and their photos, and the admin log actions for them. The partner routes answer 503 until it has been run |
 | `2026-12-28_rakan_no_shop.sql` | Lets a partner shop have no premises: `reach` takes the place of the address and the position. Until it has run, students and shops see no change, but the owner's Rakan changes and requests answer 503 |
 | `2026-12-28_bot_key.sql` | Adds the table for OpenBot's key and two admin log actions. The bot routes answer 503 until it has been run |
+| `2026-12-28_ssm_certificate.sql` | Adds the SSM certificate of partner shops: the file that waits, the dates of the last check, and five admin log actions. Until it has run, no shop is asked for one and none is needed to publish; the certificate routes answer 503 |
 
 ## Reported posts
 
@@ -222,8 +224,8 @@ owner connection: DeepSeek balance, chats, shop taps. Until the advisor's
 
 `GET /bot-api/notices` with `Authorization: Bearer KEY` says what needs the owner
 now: reported and hidden posts, new shop applications, what partner shops ask for
-(a password link, a new address or number, going on) or send to be checked, and
-trouble with Tanya. It only reads, and the key opens nothing else. It never sends a person's name, a
+(a password link, a new address or number, going on) or send to be checked, SSM
+certificates that wait or run out, and trouble with Tanya. It only reads, and the key opens nothing else. It never sends a person's name, a
 phone number or the text of a post.
 
 - The owner makes the key in the admin (Numbers, "OpenBot"). It is shown once; the
@@ -253,6 +255,12 @@ its card shows once the owner publishes it. Design: the site repo,
   No route takes a shop id: the shop is always the one that is logged in.
 - `rakan_shop.py`: hours, phone and closing dates go live at once; name, prices,
   photos and the offer wait in `draft` until the owner publishes or rejects.
+- `rakan_certificates.py`: the SSM certificate. A shop uploads one picture, the
+  owner verifies or rejects it, and the file is deleted; only the dates stay.
+  A card that is not live needs a checked certificate to be published. A live
+  card never goes off by itself. The owner alone gets a link to the file, for 10
+  minutes. Files nobody checked go after 30 days. Design: the site repo,
+  `docs/specs/ssm-certificate.md`.
 - `partner_badge.py`: the small page behind the badge code a shop puts on its
   own website. The site forwards `/lencana` to it. Its fonts come from the site,
   so it looks right only there.
@@ -262,8 +270,8 @@ its card shows once the owner publishes it. Design: the site repo,
   suggestion: approving, or `position` in the answer to a request, decides it.
 - A shop without premises (it comes to the student or meets on campus) has
   `reach` instead of an address and a position: its ways to serve and 1 to 5
-  campuses. The owner decides the campuses. Its card has no position, and the
-  address on its SSM certificate is never sent to or kept by this API.
+  campuses. The owner decides the campuses. Its card has no position. The address
+  on its SSM certificate is checked with the certificate and never written down.
 - `campuses.json` is a copy of the site's `data/campuses.json`. Update both.
 - Contact name and number, SSM number, address, notes and payment details are
   never in a public answer. The WhatsApp number on the card is a separate field

@@ -742,7 +742,8 @@ def test_before_the_migration(owner, client):
         run(sql)
         run(sql)  # twice is safe
         # It put back its own list of log actions; the newest list goes last.
-        for later in ('2026-12-26_shop_pin', '2026-12-28_bot_key', '2026-12-28_rakan_no_shop'):
+        for later in ('2026-12-26_shop_pin', '2026-12-28_bot_key', '2026-12-28_rakan_no_shop',
+                      '2026-12-28_ssm_certificate'):
             run(Path(f'migrations/{later}.sql').read_text())
     assert owner('/requests').json() == []
 

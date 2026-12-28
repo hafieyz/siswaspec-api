@@ -13,6 +13,7 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, model_va
 import admin_store
 import photo_store
 import rakan_applications as applications
+import rakan_certificates as certificates
 import rakan_login as login
 import rakan_partners as partners
 import rakan_requests as requests
@@ -20,6 +21,7 @@ import rakan_rules as rules
 from admin import ip_hash, iso_dt, require_admin, require_configured, require_write
 
 LONGEST_TERM = timedelta(days=750)  # a slip of the finger, not a real date
+LONGEST_CERTIFICATE = timedelta(days=3660)  # the same; a registration runs 1 to 5 years
 
 
 def rakan_errors():
@@ -52,6 +54,12 @@ def rakan_errors():
         raise HTTPException(status_code=422, detail='unknown photo')
     except partners.NotReady as exc:
         raise HTTPException(status_code=422, detail={'missing': exc.missing})
+    except certificates.Replaced:
+        raise HTTPException(status_code=409, detail='replaced')
+    except certificates.NotExpired:
+        raise HTTPException(status_code=409, detail='not expired')
+    except certificates.AddressToCheck:
+        raise HTTPException(status_code=422, detail='address not checked')
     except photo_store.StoreDown:
         raise HTTPException(status_code=503, detail='photos not available')
     except (UndefinedTable, UndefinedColumn):
@@ -94,13 +102,15 @@ class Place(rules.Pin):
 
 class ApproveIn(Place):
     ssmChecked: Literal[True]
-    addressChecked: Literal[True]  # of the shop, or the one on the SSM certificate
+    addressChecked: bool = False  # without premises, later: with the certificate
     shopId: Optional[str] = Field(None, pattern=rules.SHOP_ID)
 
     @model_validator(mode='after')
-    def listing_only_with_premises(self):
+    def fits_the_kind_of_shop(self):
         if self.campuses and self.shopId:
             raise ValueError('a shop without premises has no listing')
+        if not self.campuses and not self.addressChecked:
+            raise ValueError('the address is checked first')
         return self
 
 
@@ -131,7 +141,8 @@ def application_status(request: Request, app_id: str, body: StatusIn):
 
 @router.post('/applications/{app_id}/approve', status_code=201, dependencies=WRITE)
 def approve_application(request: Request, app_id: str, body: ApproveIn):
-    pid = partners.approve(app_id, body.shopId, body.lat, body.lon, body.campuses)
+    pid = partners.approve(app_id, body.shopId, body.lat, body.lon, body.campuses,
+                           body.addressChecked)
     note(request, 'application-approve', 'partner', pid)
     return {'id': pid}
 
@@ -174,10 +185,31 @@ class DetailsIn(rules.Pin):
                 'notes': self.notes}
 
 
+def not_expired(d: date) -> date:
+    if not rules.today() < d <= rules.today() + LONGEST_CERTIFICATE:
+        raise ValueError('is not a date a certificate runs until')
+    return d
+
+
+class SeenIn(BaseModel):
+    """What the owner read on a certificate. expiresOn is always said: null is a
+    Sdn. Bhd. or PLT, whose certificate has no such date."""
+    matches: Literal[True]
+    expiresOn: Optional[Annotated[date, AfterValidator(not_expired)]]
+    addressChecked: bool = False
+
+
 class CreateIn(DetailsIn):
     ssmChecked: Literal[True]
-    addressChecked: Literal[True]
+    addressChecked: bool = False
     agreedOn: Day
+    certificate: Optional[SeenIn] = None  # none: the shop uploads it
+
+    @model_validator(mode='after')
+    def address_checked_in_time(self):
+        if not self.addressChecked and (self.address or self.certificate):
+            raise ValueError('the address is checked with the shop or its certificate')
+        return self
 
 
 class DraftIn(BaseModel):
@@ -205,7 +237,16 @@ class TermIn(BaseModel):
         return self
 
 
-def partner_out(r: dict, taps: dict) -> dict:
+def certificate_out(r: dict, waiting: dict | None) -> dict | None:
+    day = rules.today()
+    out = certificates.look(r, waiting, day)
+    return out and {
+        **out, 'askedOn': r['cert_asked_on'], 'waitUntil': r['cert_wait_until'],
+        'late': certificates.late(r, waiting, day), 'file': waiting and waiting['id'],
+        'sentAt': iso_dt(waiting['created_at']) if waiting else None}
+
+
+def partner_out(r: dict, taps: dict, waiting: dict | None) -> dict:
     return {
         'id': r['id'], 'shopId': r['shop_id'], 'state': partners.state(r), 'rev': r['rev'],
         'contactName': r['contact_name'], 'contactPhone': r['contact_phone'], 'ssm': r['ssm'],
@@ -216,7 +257,7 @@ def partner_out(r: dict, taps: dict) -> dict:
         'plan': r['plan'], 'amountRm': r['amount_rm'], 'paidOn': r['paid_on'],
         'startsOn': r['starts_on'], 'endsOn': r['ends_on'], 'endedOn': r['ended_on'],
         'draft': r['draft'], 'live': r['live'], 'changed': r['draft'] != r['live'],
-        'missing': rules.missing(rules.Content(**r['draft'])),
+        'missing': partners.missing_for(r), 'certificate': certificate_out(r, waiting),
         'photoUrls': partners.photo_urls(r), 'taps': taps,
         # Part B. .get(): the columns may not exist until its migration has run.
         'hasPassword': bool(r.get('password_hash')), 'rejectReason': r.get('reject_reason'),
@@ -227,12 +268,13 @@ def partner_out(r: dict, taps: dict) -> dict:
 
 @router.get('/partners', dependencies=READ)
 def list_partners():
-    return [partner_out(r, taps) for r, taps in partners.for_owner()]
+    return [partner_out(r, taps, waiting) for r, taps, waiting in partners.for_owner()]
 
 
 @router.post('/partners', status_code=201, dependencies=WRITE)
 def create_partner(request: Request, body: CreateIn):
-    pid = partners.create(body.columns(), body.agreedOn)
+    seen = body.certificate and {'expires_on': body.certificate.expiresOn}
+    pid = partners.create(body.columns(), body.agreedOn, body.addressChecked, seen)
     note(request, 'partner-create', 'partner', pid)
     return {'id': pid}
 
@@ -284,6 +326,60 @@ def delete_partner(request: Request, pid: str):
     partners.delete(pid)
     note(request, 'partner-delete', 'partner', pid)
     return {'status': 'deleted'}
+
+
+# -------------------------------------------------------- SSM certificate ---
+class VerifyIn(SeenIn):
+    file: str  # the one the owner looked at
+
+
+class RefuseIn(BaseModel):
+    file: str
+    reason: Literal['blurry', 'expired', 'mismatch', 'ic', 'other']
+
+
+def until(expires_on: date | None) -> str:
+    return f'until {expires_on}' if expires_on else 'no expiry date'
+
+
+@router.get('/partners/{pid}/certificate', dependencies=READ)
+def certificate_link(pid: str):
+    return certificates.link(pid)
+
+
+@router.post('/partners/{pid}/certificate/verify', dependencies=WRITE)
+def verify_certificate(request: Request, pid: str, body: VerifyIn):
+    certificates.verify(pid, body.file, body.expiresOn, body.addressChecked)
+    note(request, 'certificate-verify', 'partner', pid, until(body.expiresOn))
+    return {'status': 'verified'}
+
+
+@router.post('/partners/{pid}/certificate/reject', dependencies=WRITE)
+def reject_certificate(request: Request, pid: str, body: RefuseIn):
+    certificates.reject(pid, body.file, body.reason)
+    note(request, 'certificate-reject', 'partner', pid, body.reason)
+    return {'status': 'rejected'}
+
+
+@router.post('/partners/{pid}/certificate/seen', dependencies=WRITE)
+def certificate_seen(request: Request, pid: str, body: SeenIn):
+    certificates.seen(pid, body.expiresOn, body.addressChecked)
+    note(request, 'certificate-seen', 'partner', pid, until(body.expiresOn))
+    return {'status': 'verified'}
+
+
+@router.post('/partners/{pid}/certificate/ask', dependencies=WRITE)
+def ask_for_certificate(request: Request, pid: str):
+    certificates.ask(pid)
+    note(request, 'certificate-ask', 'partner', pid)
+    return {'status': 'asked'}
+
+
+@router.post('/partners/{pid}/certificate/wait', dependencies=WRITE)
+def wait_for_certificate(request: Request, pid: str):
+    day = certificates.wait(pid)
+    note(request, 'certificate-wait', 'partner', pid, f'until {day}')
+    return {'until': day}
 
 
 # ---------------------------------------------------- the shop's own login ---

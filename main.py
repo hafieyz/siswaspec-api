@@ -667,14 +667,19 @@ def get_partner_badge(request: Request, kedai: str = '', saiz: str = '', bahasa:
         return partner_badge.nothing(503)
 
 
-async def keep_card_photo(request: Request, add, partner_id: str, label: str) -> dict:
+async def clean_upload(request: Request, add, *args):
+    """Read the picture in the body and give it to add, on a photo thread."""
     if not photo_store.enabled():
         raise HTTPException(status_code=503, detail='photos not available')
     data = await read_capped(request, photo_image.MAX_BYTES)
     try:
-        photo_id, rev = await on_photo_thread(add, partner_id, label, data)
+        return await on_photo_thread(add, *args, data)
     except photo_image.BadPhoto:
         raise HTTPException(status_code=422, detail='not a readable photo')
+
+
+async def keep_card_photo(request: Request, add, partner_id: str, label: str) -> dict:
+    photo_id, rev = await clean_upload(request, add, partner_id, label)
     return {'id': photo_id, 'rev': rev}
 
 
@@ -690,3 +695,10 @@ async def upload_partner_photo(request: Request, partner_id: str, label: rakan_r
 async def upload_own_photo(request: Request, row: rakan_api.Shop, label: rakan_rules.PhotoLabel):
     rakan_shop.check_open(row)  # before the photo is read
     return await keep_card_photo(request, rakan_shop.add_photo, row['id'], label)
+
+
+@app.post('/rakan-api/certificate', status_code=201, dependencies=rakan_api.CERTIFICATE)
+async def upload_certificate(request: Request, row: rakan_api.Shop):
+    rakan_shop.check_open(row)  # before the picture is read
+    await clean_upload(request, rakan_shop.add_certificate, row['id'])
+    return {'status': 'waiting'}

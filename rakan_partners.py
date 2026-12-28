@@ -18,13 +18,14 @@ import secrets
 import threading
 from datetime import date, timedelta
 
-from psycopg.errors import UniqueViolation
+from psycopg.errors import UndefinedTable, UniqueViolation
 from psycopg.types.json import Jsonb
 
 import db
 import photo_image
 import photo_store
 import rakan_applications
+import rakan_certificates as certificates
 import rakan_login
 import rakan_requests
 import rakan_rules as rules
@@ -104,7 +105,9 @@ def _json(reach: dict | None) -> Jsonb | None:
 
 
 # ----------------------------------------------------------- make and change ---
-def _insert(conn, d: dict, draft: dict, agreed_on: date) -> str:
+def _insert(conn, d: dict, draft: dict, agreed_on: date, address_checked: bool) -> str:
+    """address_checked may be False only without premises: then the address is
+    checked with the certificate."""
     pid = 'rk-' + secrets.token_hex(6)
     day = rules.today()
     try:
@@ -114,7 +117,8 @@ def _insert(conn, d: dict, draft: dict, agreed_on: date) -> str:
             'values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) returning *',
             (pid, d['shop_id'], d['contact_name'], d['contact_phone'], d['ssm'],
              rules.ssm_key(d['ssm']), d['address'], d['lat'], d['lon'], _json(d['reach']),
-             d.get('notes', ''), agreed_on, day, day, Jsonb(draft))).fetchone()
+             d.get('notes', ''), agreed_on, day, day if address_checked else None,
+             Jsonb(draft))).fetchone()
     except UniqueViolation:
         raise Taken
     _check_room(conn, row, count_drafts=True)
@@ -122,7 +126,7 @@ def _insert(conn, d: dict, draft: dict, agreed_on: date) -> str:
 
 
 def approve(app_id: str, shop_id: str | None, lat: float | None, lon: float | None,
-            campuses: list[str] | None) -> str:
+            campuses: list[str] | None, address_checked: bool) -> str:
     """Turn an application into a draft partner. The application is deleted:
     everything worth keeping has moved. The owner decides the position, or the
     campuses of a shop without premises."""
@@ -138,7 +142,7 @@ def approve(app_id: str, shop_id: str | None, lat: float | None, lon: float | No
             name=a['shop_name'], place=a['area'], whatsapp=a['contact_phone'],
             services=[{'key': k} for k in a['services'][:6]])
         return _insert(conn, {**a, 'shop_id': shop_id, 'lat': lat, 'lon': lon, 'reach': reach},
-                       draft.model_dump(mode='json'), a['sent_on'])
+                       draft.model_dump(mode='json'), a['sent_on'], address_checked)
 
 
 def decided(asked: dict | None, campuses: list[str] | None) -> dict | None:
@@ -148,11 +152,17 @@ def decided(asked: dict | None, campuses: list[str] | None) -> dict | None:
     return {'ways': asked['ways'], 'campuses': campuses} if asked else None
 
 
-def create(details: dict, agreed_on: date) -> str:
+def create(details: dict, agreed_on: date, address_checked: bool,
+           certificate: dict | None = None) -> str:
+    """certificate: {'expires_on': a date or None} when the owner has seen one."""
     with db.pool().connection() as conn:
         one_at_a_time(conn)
         draft = rules.Content(whatsapp=details['contact_phone'])
-        return _insert(conn, details, draft.model_dump(mode='json'), agreed_on)
+        pid = _insert(conn, details, draft.model_dump(mode='json'), agreed_on, address_checked)
+        if certificate:
+            set_(conn, pid, **certificates.checked(details, certificate['expires_on'],
+                                                   address_checked))
+        return pid
 
 
 def save_details(pid: str, details: dict) -> None:
@@ -165,6 +175,10 @@ def save_details(pid: str, details: dict) -> None:
             checked['ssm_checked_on'] = day
         if any(details[k] != old[k] for k in ('address', 'lat', 'lon')):
             checked['address_checked_on'] = day
+        if details['ssm'] != old['ssm'] and certificates.known(old):
+            checked.update(certificates.FORGET)  # it was for the old number
+            if details['reach']:
+                checked['address_checked_on'] = None
         row = set_(conn, pid, **{**details, 'reach': _json(details['reach'])},
                    ssm_key=rules.ssm_key(details['ssm']), **checked)
         _check_room(conn, row)
@@ -217,13 +231,22 @@ def reject(pid: str, rev: int, reason: str | None) -> None:
         set_(conn, pid, sent_at=None if reason else rules.now(), reject_reason=reason)
 
 
+def missing_for(row: dict) -> list[str]:
+    """What the owner still needs to publish. A card that is live already is
+    never held back by its certificate."""
+    out = rules.missing(rules.Content(**row['draft']))
+    if state(row) != 'live' and not certificates.ok(row, rules.today()):
+        out.append('certificate')
+    return out
+
+
 def publish(pid: str, rev: int) -> None:
     with db.pool().connection() as conn:
         one_at_a_time(conn)
         row = get(conn, pid)
         if row['rev'] != rev:
             raise Stale
-        missing = rules.missing(rules.Content(**row['draft']))
+        missing = missing_for(row)
         if missing:
             raise NotReady(missing)
         day = rules.today()
@@ -251,10 +274,13 @@ def hide(pid: str) -> None:
 
 def end(pid: str, on: date | None = None) -> None:
     with db.pool().connection() as conn:
-        if get(conn, pid)['status'] != 'ended':
+        row = get(conn, pid)
+        if row['status'] != 'ended':
             mark_gone(conn, set_(conn, pid, status='ended', live=None, sent_at=None,
                                   ended_on=on or rules.today()))
+            certificates.drop(conn, row)
     delete_gone(pid)
+    certificates.delete_gone(pid)
 
 
 def set_term(pid: str, plan: str, amount_rm: int | None, paid_on: date | None,
@@ -272,8 +298,8 @@ def delete(pid: str) -> None:
         if get(conn, pid)['status'] != 'ended':
             raise NotEnded
         conn.execute('update partner_photos set gone = true where partner_id = %s', (pid,))
-    if not delete_gone(pid):
-        raise photo_store.StoreDown('photos not deleted')
+    if not (delete_gone(pid) and certificates.delete_gone(pid)):
+        raise photo_store.StoreDown('files not deleted')
     with db.pool().connection() as conn:
         conn.execute("delete from partners where id = %s and status = 'ended'", (pid,))
 
@@ -294,23 +320,31 @@ def mark_gone(conn, row: dict) -> None:
 
 
 def delete_gone(pid: str | None = None) -> bool:
-    """Delete the files, then the rows, of photos marked gone. False if any
-    are left because the bucket could not be reached."""
-    with db.pool().connection() as conn:
-        ids = [r['id'] for r in conn.execute(
-            'select id from partner_photos where gone and (%s::text is null or partner_id = %s) '
-            'limit 100', (pid, pid)).fetchall()]
+    return delete_files('partner_photos', lambda i: keys(i).values(), pid)
+
+
+def delete_files(table: str, names, pid: str | None) -> bool:
+    """Delete the files, then the rows, of what is marked gone. False if any
+    are left because the bucket could not be reached. table and names(id) come
+    from our own code."""
+    try:
+        with db.pool().connection() as conn:
+            ids = [r['id'] for r in conn.execute(
+                f'select id from {table} where gone and (%s::text is null or partner_id = %s) '
+                'limit 100', (pid, pid)).fetchall()]
+    except UndefinedTable:  # certificates, before their migration
+        return True
     if not ids:
         return True
     try:
         if not photo_store.enabled():
             raise photo_store.StoreDown('photos are off')
-        photo_store.delete([name for i in ids for name in keys(i).values()])
+        photo_store.delete([name for i in ids for name in names(i)])
     except photo_store.StoreDown:
-        log.warning('rakan: %s photo(s) not deleted yet; trying again tomorrow', len(ids))
+        log.warning('rakan: %s of %s not deleted yet; trying again tomorrow', len(ids), table)
         return False
     with db.pool().connection() as conn:
-        conn.execute('delete from partner_photos where gone and id = any(%s)', (ids,))
+        conn.execute(f'delete from {table} where gone and id = any(%s)', (ids,))
     return True
 
 
@@ -397,8 +431,8 @@ def state(row: dict) -> str:
     return 'live' if rules.is_live(row, rules.today()) else 'stopped'
 
 
-def for_owner() -> list[tuple[dict, dict]]:
-    """(partner, taps this and last month), newest first."""
+def for_owner() -> list[tuple[dict, dict, dict | None]]:
+    """(partner, taps this and last month, certificate that waits), newest first."""
     this = rules.today().replace(day=1)
     last = rules.add_months(this, -1)
     with db.pool().connection() as conn:
@@ -407,13 +441,14 @@ def for_owner() -> list[tuple[dict, dict]]:
             'select shop_id, kind, day >= %s as recent, sum(count)::int as n from shop_taps '
             'where day >= %s and shop_id = any(%s) group by 1, 2, 3',
             (this, last, [_tap_id(r) for r in rows])).fetchall()
+        files = certificates.waiting_of(conn, rows)
     out = []
     for r in rows:
         totals = {m: dict.fromkeys(TAP_KINDS, 0) for m in ('thisMonth', 'lastMonth')}
         for t in taps:
             if t['shop_id'] == _tap_id(r):
                 totals['thisMonth' if t['recent'] else 'lastMonth'][t['kind']] = t['n']
-        out.append((r, totals))
+        out.append((r, totals, files.get(r['id'])))
     return out
 
 
@@ -442,10 +477,13 @@ def reminders(conn) -> dict:
     asked = conn.execute("select count(*)::int as n from partner_requests "
                          "where status = 'open'").fetchone()['n']
     rows = conn.execute("select * from partners where status <> 'ended'").fetchall()
+    files = certificates.waiting_of(conn, rows)
     live = [r for r in rows if rules.is_live(r, day)]
     priced = [date.fromisoformat(r['live']['pricesOn']) for r in live if r['live']['pricesOn']]
     return {'waiting': waiting, 'requests': asked,
             'changes': sum(r['sent_at'] is not None for r in rows),
+            'certificates': len(files) + sum(certificates.late(r, files.get(r['id']), day)
+                                             for r in rows),
             'endingSoon': sum(r['ends_on'] <= day + timedelta(days=14) for r in live),
             'priceChecks': sum(day >= rules.add_months(d, rules.PRICES_CHECK_MONTHS)
                                for d in priced)}
@@ -472,8 +510,12 @@ def housekeeping() -> None:
         day = rules.today()
         with db.pool().connection() as conn:
             rakan_applications.delete_old(conn, day)
-            rows = conn.execute("select * from partners where status <> 'draft'").fetchall()
+            rows = conn.execute('select * from partners').fetchall()
+            if rows and certificates.known(rows[0]):
+                certificates.drop_old(conn, day)
         for r in rows:
+            if r['status'] == 'draft':
+                continue
             last_day = r['ended_on'] or r['ends_on'] + timedelta(days=rules.EXTRA_DAYS)
             if day > rules.add_months(last_day, KEEP_MONTHS):
                 end(r['id'], last_day)
@@ -482,6 +524,7 @@ def housekeeping() -> None:
                 except photo_store.StoreDown:
                     pass  # logged; the row waits for tomorrow
         delete_gone()
+        certificates.delete_gone()
         with db.pool().connection() as conn:
             rakan_login.delete_old(conn)
             rakan_requests.delete_old(conn, day)
