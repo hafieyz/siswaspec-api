@@ -20,6 +20,7 @@ CHECKS = {'ssmChecked': True, 'addressChecked': True}
 DETAILS = {'contactName': 'Contoh', 'contactPhone': '019-999 9999', 'ssm': '202601012345',
            'address': '12, Jalan Contoh', **UPTM, 'shopId': None, 'notes': 'nota rahsia'}
 CONTENT = {**CARD, 'photos': []}
+NO_DATE = {'matches': True, 'expiresOn': None}  # an SSM certificate the owner has seen
 
 
 @pytest.fixture(autouse=True)
@@ -68,7 +69,8 @@ def approve(owner, app_id, **kw):
 
 def make(owner, content=CONTENT, publish=True, **kw):
     """A partner the owner typed in, published unless told otherwise."""
-    r = owner('/partners', {**DETAILS, **CHECKS, 'agreedOn': '2026-12-24', **kw})
+    r = owner('/partners', {**DETAILS, **CHECKS, 'agreedOn': '2026-12-24',
+                            'certificate': NO_DATE, **kw})
     assert r.status_code == 201, r.text
     pid = r.json()['id']
     if content:
@@ -206,7 +208,8 @@ def test_form_to_card_to_end(client, owner, clock):
     apply(client)
     pid = approve(owner, waiting(owner)[0]['id']).json()['id']
     r = owner(f'/partners/{pid}/publish', {'rev': 1})
-    assert r.status_code == 422 and r.json()['detail'] == {'missing': ['hours']}
+    assert r.status_code == 422 and r.json()['detail'] == {'missing': ['hours', 'certificate']}
+    owner(f'/partners/{pid}/certificate/seen', NO_DATE)
     assert owner(f'/partners/{pid}/draft', {'rev': 1, 'content': CONTENT}).json() == {'rev': 2}
     assert owner(f'/partners/{pid}/publish', {'rev': 2}).status_code == 200
     card = cards(client)[0]
@@ -216,7 +219,8 @@ def test_form_to_card_to_end(client, owner, clock):
     assert owner(f'/partners/{pid}/end', {}).status_code == 200
     assert cards(client) == [] and one(owner, pid)['state'] == 'ended'
     assert [r['action'] for r in run("select action from admin_log where action <> 'login' order by id")] == [
-        'application-approve', 'partner-draft', 'partner-publish', 'partner-end']
+        'application-approve', 'certificate-seen', 'partner-draft', 'partner-publish',
+        'partner-end']
 
 
 def test_nothing_private_is_public(client, owner):
@@ -512,10 +516,10 @@ def test_overview_reminders(client, owner, clock):
     apply(client)
     make(owner)
     get = lambda: owner('/overview').json()['rakan']  # noqa: E731
-    assert get() == {'waiting': 1, 'changes': 0, 'requests': 0,
+    assert get() == {'waiting': 1, 'changes': 0, 'requests': 0, 'certificates': 0,
                      'endingSoon': 0, 'priceChecks': 0}
     clock['day'] = date(2027, 4, 1)
-    assert get() == {'waiting': 1, 'changes': 0, 'requests': 0,
+    assert get() == {'waiting': 1, 'changes': 0, 'requests': 0, 'certificates': 0,
                      'endingSoon': 1, 'priceChecks': 1}
 
 

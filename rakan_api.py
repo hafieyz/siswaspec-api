@@ -35,6 +35,7 @@ LIMITS = {
     'forgot': ('SISWASPEC_RAKAN_FORGOT_LIMIT', '3/minute;10/day', '20/minute'),
     'write': ('SISWASPEC_RAKAN_WRITE_LIMIT', '60/minute', '300/minute'),
     'photo': ('SISWASPEC_RAKAN_PHOTO_LIMIT', '10/minute;60/day', '30/minute'),
+    'certificate': ('SISWASPEC_RAKAN_CERTIFICATE_LIMIT', '5/minute;20/day', '30/minute'),
 }
 
 
@@ -102,6 +103,7 @@ def signed_in(request: Request) -> dict:
 OPEN = [Depends(from_site), Depends(shop_errors)]
 WRITE = [Depends(from_site), Depends(limited('write')), Depends(shop_errors)]
 PHOTO = [Depends(from_site), Depends(limited('photo')), Depends(shop_errors)]
+CERTIFICATE = [Depends(from_site), Depends(limited('certificate')), Depends(shop_errors)]
 Shop = Annotated[dict, Depends(signed_in)]
 router = APIRouter(prefix='/rakan-api')
 

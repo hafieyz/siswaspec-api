@@ -5,6 +5,9 @@
   * After the owner's check: name, services and prices, photos, offer. They go
     into draft only; sending sets sent_at. The owner approves by publishing the
     draft he looked at (rakan_partners.publish), or rejects with a reason.
+  * The SSM certificate: a file that waits for the owner's check
+    (rakan_certificates). A shop that is not live yet sends one before it can
+    send its page; it does not wait for the check.
   * Everything else is the owner's.
 
 Every function takes the id of the logged-in shop, never one from a browser.
@@ -14,6 +17,7 @@ from datetime import date, timedelta
 from psycopg.types.json import Jsonb
 
 import db
+import rakan_certificates as certificates
 import rakan_partners as partners
 import rakan_requests as requests
 import rakan_rules as rules
@@ -46,10 +50,13 @@ def prices_waiting(row: dict) -> bool:
                 and row['draft']['services'] != row['live']['services'])
 
 
-def missing(content: rules.Content) -> list[str]:
+def missing(row: dict, draft: dict, waiting: dict | None) -> list[str]:
     """What a shop still has to fill in before it may send its page. A photo is
     asked of the shop, not of the owner; the student offer is optional."""
-    return rules.missing(content) + ([] if content.photos else ['photos'])
+    out = rules.missing(rules.Content(**draft)) + ([] if draft['photos'] else ['photos'])
+    if partners.state(row) != 'live' and certificates.to_send(row, waiting, rules.today()):
+        out.append('certificate')
+    return out
 
 
 # ------------------------------------------------------------------ at once ---
@@ -109,7 +116,7 @@ def save(pid: str, rev: int, changes: dict, send: bool) -> int:
             draft['pricesOn'] = _prices_on(row, draft['services'])
         values = {}
         if send:
-            left = missing(rules.Content(**draft))
+            left = missing(row, draft, certificates.waiting_of(conn, [row]).get(pid))
             if left:
                 raise partners.NotReady(left)
             if draft == row['live']:
@@ -146,6 +153,10 @@ def add_photo(pid: str, label: str, data: bytes) -> tuple[str, int]:
     return partners.add_photo(pid, label, data, check=check_open)
 
 
+def add_certificate(pid: str, data: bytes) -> None:
+    certificates.add(pid, data, check=check_open)
+
+
 # ------------------------------------------------------------------ reading ---
 def page(row: dict) -> dict:
     """Everything the shop's own page shows. Named fields only: the owner's
@@ -155,13 +166,15 @@ def page(row: dict) -> dict:
     with db.pool().connection() as conn:
         asked = requests.open_kinds(conn, row['id'])
         taps = partners.shop_taps_of(conn, row)
+        waiting = certificates.waiting_of(conn, [row]).get(row['id'])
     on = row['live'] and row['live']['pricesOn']
     return {
         'state': partners.state(row), 'canEdit': can_edit(row), 'rev': row['rev'],
         'draft': row['draft'], 'live': row['live'],
         'card': rules.public_card(row, day) if live else None,
         'sentAt': row['sent_at'], 'rejectReason': row['reject_reason'],
-        'missing': missing(rules.Content(**row['draft'])),
+        'missing': missing(row, row['draft'], waiting),
+        'certificate': certificates.look(row, waiting, day),  # never the file or a link to it
         'askPrices': bool(live and on and not prices_waiting(row) and
                           day >= rules.add_months(date.fromisoformat(on),
                                                   rules.PRICES_CHECK_MONTHS)),

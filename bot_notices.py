@@ -13,9 +13,11 @@ import hashlib
 import re
 import secrets
 import unicodedata
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import db
+import rakan_certificates as certificates
+import rakan_rules as rules
 from admin_overview import MYT, _advisor, _panel
 
 ADMIN = 'https://siswaspecs.com/admin'
@@ -24,6 +26,8 @@ BALANCE = ('tanya-down', 'balance-low', 'balance-very-low')
 LINE_MAX = 60
 ASKS = {'password': 'lupa kata laluan', 'address': 'mahu tukar alamat',
         'number': 'mahu tukar nombor WhatsApp', 'continue': 'mahu sambung jadi rakan'}
+MONTHS = ('Januari', 'Februari', 'Mac', 'April', 'Mei', 'Jun', 'Julai', 'Ogos', 'September',
+          'Oktober', 'November', 'Disember')
 
 
 def now() -> datetime:  # tests replace this
@@ -118,6 +122,41 @@ def _changes(conn) -> list[dict]:
         "where sent_at is not null and status <> 'ended' order by sent_at, id limit 200").fetchall()
 
 
+def _certificates(conn, today: date) -> dict:
+    """SSM certificates: the notices, and how many wait to be checked or have expired."""
+    rows = conn.execute("select * from partners where status <> 'ended' order by id").fetchall()
+    files = certificates.waiting_of(conn, rows)
+    out, late = [], 0
+    for r in rows:
+        name, file = one_line((r['live'] or r['draft'])['name'] or ''), files.get(r['id'])
+        if file:
+            out.append((f"cert:{file['id']}", f'{name} hantar sijil SSM untuk disemak.', 'today'))
+        elif certificates.known(r) and rules.is_live(r, today):
+            late += certificates.late(r, file, today)
+            out += [(id_, text, 'shops') for id_, text in _last_check(r, name, today)]
+    return {'notices': out, 'waiting': len(files), 'late': late}
+
+
+def _last_check(r: dict, name: str, today: date) -> list[tuple[str, str]]:
+    """What the last check of a live shop's certificate says today."""
+    pid, expires, now = r['id'], r['cert_expires_on'], certificates.due(r, today)
+    on = expires and f'{expires.day} {MONTHS[expires.month - 1]} {expires.year}'
+    if now == 'soon':
+        return [(f'cert-soon:{pid}:{expires}', f'Sijil SSM {name} luput pada {on}.')]
+    if now == 'asked' and not expires and not r['cert_asked_on']:
+        return [(f"cert-again:{pid}:{r['cert_checked_on']}",
+                 f'Sijil SSM {name} perlu disemak semula.')]
+    if now != 'expired':
+        return []
+    out = [(f'cert-expired:{pid}:{expires}',
+            f'Sijil SSM {name} sudah luput pada {on}. Kad masih dipaparkan.')]
+    again = certificates.remind_again_on(r)
+    if again <= today:
+        out.append((f'cert-late:{pid}:{again}',
+                    f'{name} belum hantar sijil SSM baharu. Kad masih dipaparkan.'))
+    return out
+
+
 def _alerts(advisor: dict | None) -> tuple[list[dict], list[str]]:
     """(what is wrong, the alerts nobody can judge now)."""
     if advisor is None:
@@ -148,6 +187,8 @@ def current() -> dict:
         shops = _panel(conn, 'bot applications', _applications) or []
         asks = _panel(conn, 'bot requests', _requests) or []
         changes = _panel(conn, 'bot changes', _changes) or []
+        certs = _panel(conn, 'bot certificates', _certificates, today) or {
+            'notices': [], 'waiting': 0, 'late': 0}
         advisor = _panel(conn, 'bot advisor', _advisor, at, today - timedelta(days=6), today)
     reported = [p for p in posts if p['status'] == 'approved']
     hidden = [p for p in posts if p['status'] == 'pending']
@@ -169,10 +210,11 @@ def current() -> dict:
         _notice(f"change:{c['id']}:{c['sent']}", f"{one_line(c['name'] or '')} hantar "
                 f"{'perubahan halaman' if c['live'] else 'halaman baharu'} untuk disemak.", 'today')
         for c in changes
-    ]
-    waiting = [f'{len(rows)} {what}' for rows, what in (
-        (reported, 'post dilaporkan'), (hidden, 'post disembunyikan oleh laporan'),
-        (shops, 'permohonan kedai'), (asks, 'permintaan rakan'),
-        (changes, 'halaman rakan untuk disemak')) if rows]
+    ] + [_notice(*c) for c in certs['notices']]
+    waiting = [f'{n} {what}' for n, what in (
+        (len(reported), 'post dilaporkan'), (len(hidden), 'post disembunyikan oleh laporan'),
+        (len(shops), 'permohonan kedai'), (len(asks), 'permintaan rakan'),
+        (len(changes), 'halaman rakan untuk disemak'), (certs['waiting'], 'sijil SSM untuk disemak'),
+        (certs['late'], 'sijil SSM sudah luput')) if n]
     return {'generatedAt': at.strftime('%Y-%m-%dT%H:%M:%SZ'), 'notices': notices,
             'unknown': unknown, 'waiting': ', '.join(waiting) or None}

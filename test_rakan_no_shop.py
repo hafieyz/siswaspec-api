@@ -10,7 +10,7 @@ from pydantic import ValidationError
 import test_admin  # noqa: F401  sets the env defaults before main is imported
 from test_admin import H, clean, client, close_pool, env, password_hash  # noqa: F401
 from test_photos import run
-from test_rakan import (CHECKS, CONTENT, DETAILS, UPTM, approve, cards, fresh, make, one,  # noqa: F401
+from test_rakan import (CHECKS, CONTENT, DETAILS, NO_DATE, UPTM, approve, cards, fresh, make, one,  # noqa: F401
                         owner, waiting)
 from test_rakan_login import NEW_PLACE, ask_to_move, fresh_login, join, open_requests  # noqa: F401
 from test_rakan_rules import CARD, FORM, row
@@ -30,7 +30,8 @@ def apply(client, **kw):  # noqa: F811
 
 def roam(owner, publish=True, **kw):  # noqa: F811
     """A partner without premises, typed in by the owner."""
-    r = owner('/partners', {**ROAMING, **CHECKS, 'agreedOn': '2026-12-24', **kw})
+    r = owner('/partners', {**ROAMING, **CHECKS, 'agreedOn': '2026-12-24',
+                            'certificate': {**NO_DATE, 'addressChecked': True}, **kw})
     assert r.status_code == 201, r.text
     pid = r.json()['id']
     owner(f'/partners/{pid}/draft', {'rev': 1, 'content': CONTENT})
@@ -98,7 +99,6 @@ def test_a_campus_we_do_not_have_waits(client, owner):
 def test_the_owner_decides_the_campuses(client, owner):
     apply(client)
     aid = waiting(owner)[0]['id']
-    assert take(owner, aid, addressChecked=False).status_code == 422
     assert take(owner, aid, ['mars']).status_code == 422
     pid = take(owner, aid, ['ukm']).json()['id']
     p = one(owner, pid)
