@@ -69,6 +69,8 @@ def test_card_accepted_and_empty_draft_allowed():
     # A price needs the date it was confirmed; "by quote" alone does not.
     assert rules.missing(card(pricesOn=None)) == ['pricesOn']
     assert rules.missing(card(pricesOn=None, services=[{'key': 'ssd'}])) == []
+    # A shop may offer every service on the list.
+    assert len(card(services=[{'key': k} for k in rules.SERVICES]).services) == 10
 
 
 @pytest.mark.parametrize('hours', ['10am', 'Mo-Sa 19:00-10:00', 'Mo 25:00-26:00', 'Su off',
@@ -79,7 +81,6 @@ def test_hours_the_site_cannot_read_are_refused(hours):
 
 
 @pytest.mark.parametrize('bad', [
-    {'services': [{'key': k} for k in rules.SERVICES[:7]]},
     {'services': [{'key': 'ssd'}, {'key': 'ssd'}]},
     {'services': [{'key': 'ssd', 'priceRm': 0}]},
     {'offer': {'ms': 'x', 'code': 'uptm10'}},
