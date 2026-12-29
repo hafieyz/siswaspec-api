@@ -400,11 +400,12 @@ class PositionIn(Place):
 class DecideIn(BaseModel):
     status: Literal['open', 'done', 'dismissed']
     position: Optional[PositionIn] = None  # moves the shop to the address it asked for
+    logout: bool = False  # its phone was lost or stolen: end every login as well
 
     @model_validator(mode='after')
-    def position_only_when_done(self):
-        if self.position and self.status != 'done':
-            raise ValueError('only a request that is done moves a shop')
+    def only_when_done(self):
+        if (self.position or self.logout) and self.status != 'done':
+            raise ValueError('only a request that is done changes a shop')
         return self
 
 
@@ -443,8 +444,10 @@ def list_requests():
 
 @router.post('/requests/{rid}', dependencies=WRITE)
 def decide_request(request: Request, rid: str, body: DecideIn):
-    pid = requests.decide(rid, body.status, body.position and body.position.model_dump())
+    pid = requests.decide(rid, body.status, body.position and body.position.model_dump(), body.logout)
     note(request, 'partner-request', 'partner', pid, body.status)
+    if body.logout:
+        note(request, 'partner-logout', 'partner', pid)
     return {'status': body.status}
 
 

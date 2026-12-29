@@ -81,10 +81,17 @@ def for_owner() -> list[dict]:
             'order by r.created_at, r.id').fetchall()
 
 
-def decide(rid: str, status: str, position: dict | None = None) -> str:
+def number_done(conn, pid: str, phone: str) -> None:
+    """The shop has the number it asked for, also when the owner typed it."""
+    conn.execute("update partner_requests set status = 'done', decided_at = now() where partner_id = %s "
+                 "and kind = 'number' and status = 'open' and value = %s", (pid, phone))
+
+
+def decide(rid: str, status: str, position: dict | None = None, logout: bool = False) -> str:
     """Done, dismissed, or open again (undo). Done on a number changes it; done
     on an address moves the shop when the owner gives place, with lat and lon or
-    with campuses, whichever the shop asked for.
+    with campuses, whichever the shop asked for. logout: its phone was lost, so
+    every login ends too.
     Returns the partner's id."""
     with db.pool().connection() as conn:
         partners.one_at_a_time(conn)
@@ -101,7 +108,9 @@ def decide(rid: str, status: str, position: dict | None = None) -> str:
                 'address': r['value'], 'lat': position['lat'], 'lon': position['lon']}
             partners.move(conn, r['partner_id'], position['place'], **where)
         if status == 'done' and r['kind'] == 'number':
-            _change_number(conn, r['partner_id'], r['value'])
+            partners.change_number(conn, r['partner_id'], r['value'])
+        if logout:
+            login.end_all(conn, r['partner_id'])
         try:
             conn.execute('update partner_requests set status = %(s)s, decided_at = '
                          "case when %(s)s = 'open' then null else now() end where id = %(id)s",
@@ -113,8 +122,8 @@ def decide(rid: str, status: str, position: dict | None = None) -> str:
 
 
 def _tell(conn, r: dict, status: str, position: dict | None) -> None:
-    """The shop's bell. "Wants to continue" is answered by its new end date, and
-    a forgotten password by the new link."""
+    """The shop's bell. "Wants to continue" is answered by its new end date, a
+    forgotten password by the new link, and a number by the change itself."""
     pid, ref = r['partner_id'], f"request:{r['id']}"
     if status == 'open':
         notices.take_back(conn, pid, ref)
@@ -125,21 +134,8 @@ def _tell(conn, r: dict, status: str, position: dict | None) -> None:
         else:
             notices.add(conn, pid, 'address', ref, reach=reach,
                         value=position['place'] if reach and position else r['value'])
-    elif r['kind'] == 'number':
-        notices.add(conn, pid, 'number' if status == 'done' else 'numberNo', ref)
-    elif r['kind'] == 'continue' and status == 'dismissed':
-        notices.add(conn, pid, 'continueNo', ref)
-
-
-def _change_number(conn, pid: str, phone: str) -> None:
-    """The login number, and the card's when it was the same one."""
-    row = partners.get(conn, pid)
-    values = {'contact_phone': phone}
-    for version in ('draft', 'live'):
-        if row[version] and row[version]['whatsapp'] == row['contact_phone']:
-            values[version] = Jsonb({**row[version], 'whatsapp': phone})
-            values['rev'] = row['rev'] + 1
-    partners.changed_number(conn, partners.set_(conn, pid, **values))
+    elif r['kind'] in ('number', 'continue') and status == 'dismissed':
+        notices.add(conn, pid, r['kind'] + 'No', ref)
 
 
 def delete_old(conn, day) -> None:

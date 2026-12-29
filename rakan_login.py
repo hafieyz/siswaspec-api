@@ -101,7 +101,7 @@ def set_password(code: str, password: str) -> str:
             raise DeadLink
         row = conn.execute('update partners set password_hash = %s where id = %s returning *',
                            (hashed, used['partner_id'])).fetchone()
-        conn.execute('delete from partner_sessions where partner_id = %s', (row['id'],))
+        end_all(conn, row['id'])
         token = _start(conn, row['id'])
     with _lock:
         _tries.pop(row['contact_phone'], None)
@@ -162,7 +162,11 @@ def logout(token: str) -> None:
 def logout_everywhere(pid: str) -> None:
     with db.pool().connection() as conn:
         partners.get(conn, pid)
-        conn.execute('delete from partner_sessions where partner_id = %s', (pid,))
+        end_all(conn, pid)
+
+
+def end_all(conn, pid: str) -> None:
+    conn.execute('delete from partner_sessions where partner_id = %s', (pid,))
 
 
 def delete_old(conn) -> None:

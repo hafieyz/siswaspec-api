@@ -181,14 +181,13 @@ def save_details(pid: str, details: dict) -> None:
             if details['reach']:
                 checked['address_checked_on'] = None
         row = set_(conn, pid, **{**details, 'reach': _json(details['reach'])},
-                   ssm_key=rules.ssm_key(details['ssm']), **checked)
+                   ssm_key=rules.ssm_key(details['ssm']), **checked,
+                   **card_numbers(old, details['contact_phone']))
         _check_room(conn, row)
         if state(row) == 'live' and any(row[k] != old[k] for k in ('address', 'lat', 'lon', 'reach')):
             notices.add(conn, pid, 'changed')
         if details['contact_phone'] != old['contact_phone']:
-            changed_number(conn, row)
-            if row['password_hash']:
-                notices.add(conn, pid, 'number')
+            changed_number(conn, old, row)
 
 
 def move(conn, pid: str, place: str, address: str | None = None, lat: float | None = None,
@@ -205,11 +204,33 @@ def move(conn, pid: str, place: str, address: str | None = None, lat: float | No
                            rev=row['rev'] + 1, **values))
 
 
-def changed_number(conn, row: dict) -> None:
-    """The number is the login. A link sent to the old one stops working."""
+def card_numbers(row: dict, phone: str) -> dict:
+    """The columns that go along with a new login number: a number on the card
+    that was the same one follows it. Any other number stays."""
+    values = {}
+    for version in ('draft', 'live'):
+        card = row[version] or {}
+        same = [k for k in ('whatsapp', 'phone') if card.get(k) == row['contact_phone'] != phone]
+        if same:
+            values[version] = Jsonb({**card, **dict.fromkeys(same, phone)})
+            values['rev'] = row['rev'] + 1
+    return values
+
+
+def change_number(conn, pid: str, phone: str) -> None:
+    old = get(conn, pid)
+    changed_number(conn, old, set_(conn, pid, contact_phone=phone, **card_numbers(old, phone)))
+
+
+def changed_number(conn, old: dict, row: dict) -> None:
+    """The number is the login. A link sent to the old one stops working, and a
+    request for this very number is answered. Whoever is logged in stays so."""
     conn.execute('delete from partner_links where partner_id = %s', (row['id'],))
+    rakan_requests.number_done(conn, row['id'], row['contact_phone'])
     if row['password_hash']:
         rakan_login.check_number_free(conn, row)
+        card = old['live'] or old['draft']
+        notices.add(conn, row['id'], 'number', card=card['whatsapp'] == old['contact_phone'])
 
 
 def save_draft(pid: str, rev: int, content: rules.Content) -> int:
