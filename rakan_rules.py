@@ -205,7 +205,7 @@ Hours = Annotated[str, Field(max_length=200), AfterValidator(_hours)]
 class ShopPart(Strict):
     """The part of the card a shop writes itself and the owner checks."""
     name: Optional[text(80)] = None
-    services: list[Service] = Field([], max_length=6)
+    services: list[Service] = Field([], max_length=len(SERVICES))
     offer: Optional[Offer] = None
     photos: list[Photo] = Field([], max_length=5)  # the first is the cover
 

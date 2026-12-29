@@ -140,7 +140,7 @@ def approve(app_id: str, shop_id: str | None, lat: float | None, lon: float | No
         reach = decided(a.get('reach'), campuses)
         draft = rules.Content(
             name=a['shop_name'], place=a['area'], whatsapp=a['contact_phone'],
-            services=[{'key': k} for k in a['services'][:6]])
+            services=[{'key': k} for k in a['services']])
         return _insert(conn, {**a, 'shop_id': shop_id, 'lat': lat, 'lon': lon, 'reach': reach},
                        draft.model_dump(mode='json'), a['sent_on'], address_checked)
 

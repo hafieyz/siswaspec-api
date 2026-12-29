@@ -189,6 +189,14 @@ def test_approve_needs_both_checks(client, owner):
     assert owner('/partners').json() == []
 
 
+def test_approve_keeps_every_service_the_shop_ticked(client, owner):
+    apply(client, services=list(rules.SERVICES))
+    pid = approve(owner, waiting(owner)[0]['id']).json()['id']
+    p = one(owner, pid)
+    assert [s['key'] for s in p['draft']['services']] == list(rules.SERVICES)
+    assert owner(f'/partners/{pid}/draft', {'rev': p['rev'], 'content': p['draft']}).status_code == 200
+
+
 def test_approve_makes_a_draft_nobody_can_see(client, owner):
     apply(client)
     aid = waiting(owner)[0]['id']
