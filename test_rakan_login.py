@@ -480,7 +480,7 @@ def test_an_ended_shop_looks_but_does_not_edit(shop, owner):
     page = shop.page()
     assert (page['state'], page['canEdit'], page['sentAt']) == ('ended', False, None)
     for path, body in POSTS.items():
-        want = 202 if path == '/requests' else 409
+        want = {'/requests': 202, '/notices/seen': 204}.get(path, 409)  # it still has the bell
         r = shop.post(path, body)
         assert r.status_code == want, path
     assert shop.draft({'name': 'X'}).json()['detail'] == 'ended'
