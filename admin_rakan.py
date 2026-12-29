@@ -15,6 +15,7 @@ import photo_store
 import rakan_applications as applications
 import rakan_certificates as certificates
 import rakan_login as login
+import rakan_notices as notices
 import rakan_partners as partners
 import rakan_requests as requests
 import rakan_rules as rules
@@ -60,6 +61,10 @@ def rakan_errors():
         raise HTTPException(status_code=409, detail='not expired')
     except certificates.AddressToCheck:
         raise HTTPException(status_code=422, detail='address not checked')
+    except notices.Ended:
+        raise HTTPException(status_code=409, detail='ended')
+    except notices.NoLiveShops:
+        raise HTTPException(status_code=409, detail='no live shops')
     except photo_store.StoreDown:
         raise HTTPException(status_code=503, detail='photos not available')
     except (UndefinedTable, UndefinedColumn):
@@ -441,3 +446,47 @@ def decide_request(request: Request, rid: str, body: DecideIn):
     pid = requests.decide(rid, body.status, body.position and body.position.model_dump())
     note(request, 'partner-request', 'partner', pid, body.status)
     return {'status': body.status}
+
+
+# ------------------------------------------------------- messages to shops ---
+class Words(rules.Strict):
+    title: rules.text(60)
+    text: rules.long_text(300)
+
+
+class MessageIn(rules.Strict):
+    id: str = Field(pattern='^[0-9a-f]{32}$')
+    to: Optional[str] = Field(None, max_length=64)  # none: every live shop
+    ms: Words
+    en: Optional[Words] = None
+    # The part of the shop's page its button opens.
+    go: Optional[Literal['closing', 'hours', 'photos', 'services', 'offer', 'certificate']] = None
+
+
+def message_out(m: dict) -> dict:
+    return {**m, 'at': iso_dt(m['at']), 'readAt': iso_dt(m['readAt']) if m['readAt'] else None}
+
+
+def note_message(request: Request, action: str, mid: str, to: str | None, detail: str = '') -> None:
+    """Who it went to, never the text."""
+    note(request, action, *(('partner', to) if to else ('message', mid)), detail)
+
+
+@router.get('/messages', dependencies=READ)
+def list_messages():
+    return [message_out(m) for m in notices.sent()]
+
+
+@router.post('/messages', status_code=201, dependencies=WRITE)
+def send_message(request: Request, body: MessageIn):
+    m = notices.send(body.id, body.to, body.ms.model_dump(), body.en and body.en.model_dump(), body.go)
+    n = m['sentTo']
+    note_message(request, 'message-send', body.id, body.to,
+                 '' if body.to else f"to {n} {'shop' if n == 1 else 'shops'}")
+    return message_out(m)
+
+
+@router.post('/messages/{mid}/delete', dependencies=WRITE)
+def delete_message(request: Request, mid: str):
+    note_message(request, 'message-delete', mid, notices.delete(mid))
+    return {'deleted': True}

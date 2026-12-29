@@ -15,6 +15,7 @@ from psycopg.types.json import Jsonb
 
 import db
 import rakan_login as login
+import rakan_notices as notices
 import rakan_partners as partners
 import rakan_rules as rules
 
@@ -107,7 +108,27 @@ def decide(rid: str, status: str, position: dict | None = None) -> str:
                          {'s': status, 'id': rid})
         except UniqueViolation:
             raise AlreadyOpen
+        _tell(conn, r, status, position)
     return r['partner_id']
+
+
+def _tell(conn, r: dict, status: str, position: dict | None) -> None:
+    """The shop's bell. "Wants to continue" is answered by its new end date, and
+    a forgotten password by the new link."""
+    pid, ref = r['partner_id'], f"request:{r['id']}"
+    if status == 'open':
+        notices.take_back(conn, pid, ref)
+    elif r['kind'] == 'address':
+        reach = bool(r.get('reach'))
+        if status == 'dismissed':
+            notices.add(conn, pid, 'addressNo', ref, reach=reach)
+        else:
+            notices.add(conn, pid, 'address', ref, reach=reach,
+                        value=position['place'] if reach and position else r['value'])
+    elif r['kind'] == 'number':
+        notices.add(conn, pid, 'number' if status == 'done' else 'numberNo', ref)
+    elif r['kind'] == 'continue' and status == 'dismissed':
+        notices.add(conn, pid, 'continueNo', ref)
 
 
 def _change_number(conn, pid: str, phone: str) -> None:

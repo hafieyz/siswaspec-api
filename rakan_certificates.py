@@ -17,6 +17,7 @@ from datetime import date, timedelta
 import db
 import photo_image
 import photo_store
+import rakan_notices as notices
 import rakan_partners as partners
 import rakan_rules as rules
 
@@ -168,10 +169,15 @@ FORGET = {'cert_checked_on': None, 'cert_expires_on': None, 'cert_asked_on': Non
           'cert_wait_until': None, 'cert_reason': None}
 
 
+def _accepted(conn, pid: str, expires_on: date | None) -> None:
+    notices.add(conn, pid, 'cert', on=expires_on and str(expires_on))
+
+
 def verify(pid: str, cert_id: str, expires_on: date | None, address_checked: bool) -> None:
     with db.pool().connection() as conn:
         row = _decide(conn, pid, cert_id)
         partners.set_(conn, pid, **checked(row, expires_on, address_checked))
+        _accepted(conn, pid, expires_on)
     delete_gone(pid)
 
 
@@ -179,6 +185,7 @@ def reject(pid: str, cert_id: str, reason: str) -> None:
     with db.pool().connection() as conn:
         _decide(conn, pid, cert_id)
         partners.set_(conn, pid, cert_reason=reason)
+        notices.add(conn, pid, 'certNo', reason=reason)
     delete_gone(pid)
 
 
@@ -188,6 +195,7 @@ def seen(pid: str, expires_on: date | None, address_checked: bool) -> None:
         row = partners.get(conn, pid)
         partners.set_(conn, pid, **checked(row, expires_on, address_checked))
         _drop(conn, pid)
+        _accepted(conn, pid, expires_on)
     delete_gone(pid)
 
 
@@ -195,6 +203,7 @@ def ask(pid: str) -> None:
     with db.pool().connection() as conn:
         partners.get(conn, pid)
         partners.set_(conn, pid, cert_asked_on=rules.today(), cert_reason=None)
+        notices.add(conn, pid, 'certAsk')
 
 
 def wait(pid: str) -> date:
@@ -211,11 +220,13 @@ def wait(pid: str) -> date:
 # ------------------------------------------------------------ daily tidy-up ---
 def drop_old(conn, day: date) -> None:
     """Files nobody checked in time. The shop is asked to send one again."""
-    conn.execute(
+    told = conn.execute(
         'with old as (update partner_certificates set gone = true where not gone and '
         "(created_at at time zone 'Asia/Kuala_Lumpur')::date <= %s - %s returning partner_id) "
-        "update partners set cert_reason = 'unchecked' where id in (select partner_id from old)",
-        (day, KEEP_DAYS))
+        "update partners set cert_reason = 'unchecked' where id in (select partner_id from old) "
+        'returning id', (day, KEEP_DAYS)).fetchall()
+    for r in told:
+        notices.add(conn, r['id'], 'certNo', reason='unchecked')
 
 
 def delete_gone(pid: str | None = None) -> bool:

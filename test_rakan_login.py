@@ -214,14 +214,14 @@ def test_changing_the_number_kills_the_old_link(owner):
 POSTS = {'/hours': {'hours': 'Mo-Su 09:00-18:00'}, '/phone': {'phone': None},
          '/closed-today': {'closed': True}, '/closing': {'first': None, 'last': None},
          '/prices-right': {}, '/draft': {'rev': 1, 'changes': {}, 'send': False},
-         '/discard': {'rev': 1}, '/requests': {'kind': 'continue'}}
+         '/discard': {'rev': 1}, '/requests': {'kind': 'continue'}, '/notices/seen': {'ids': [1]}}
 
 
 def test_every_route_needs_a_login_and_the_site(owner):
     b = join(owner, make(owner))
     # A new route must be added to POSTS, or here with a reason. /photos is in main.py.
     assert {r.path.removeprefix('/rakan-api') for r in rakan_api.router.routes} == {
-        *POSTS, '/me', '/login', '/logout', '/link', '/password', '/forgot'}
+        *POSTS, '/me', '/notices', '/login', '/logout', '/link', '/password', '/forgot'}
     for path, body in POSTS.items():
         assert Browser().post(path, body).status_code == 401, path
         for bad in ({}, {'X-Rakan': '1'}, {**R, 'Origin': 'https://evil.example'},
@@ -480,7 +480,7 @@ def test_an_ended_shop_looks_but_does_not_edit(shop, owner):
     page = shop.page()
     assert (page['state'], page['canEdit'], page['sentAt']) == ('ended', False, None)
     for path, body in POSTS.items():
-        want = 202 if path == '/requests' else 409
+        want = {'/requests': 202, '/notices/seen': 204}.get(path, 409)  # it still has the bell
         r = shop.post(path, body)
         assert r.status_code == want, path
     assert shop.draft({'name': 'X'}).json()['detail'] == 'ended'
@@ -743,7 +743,7 @@ def test_before_the_migration(owner, client):
         run(sql)  # twice is safe
         # It put back its own list of log actions; the newest list goes last.
         for later in ('2026-12-26_shop_pin', '2026-12-28_bot_key', '2026-12-28_rakan_no_shop',
-                      '2026-12-28_ssm_certificate'):
+                      '2026-12-28_ssm_certificate', '2026-12-29_shop_bell'):
             run(Path(f'migrations/{later}.sql').read_text())
     assert owner('/requests').json() == []
 
