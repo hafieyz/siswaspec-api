@@ -214,14 +214,14 @@ def test_changing_the_number_kills_the_old_link(owner):
 POSTS = {'/hours': {'hours': 'Mo-Su 09:00-18:00'}, '/phone': {'phone': None},
          '/closed-today': {'closed': True}, '/closing': {'first': None, 'last': None},
          '/prices-right': {}, '/draft': {'rev': 1, 'changes': {}, 'send': False},
-         '/discard': {'rev': 1}, '/requests': {'kind': 'continue'}}
+         '/discard': {'rev': 1}, '/requests': {'kind': 'continue'}, '/notices/seen': {'ids': [1]}}
 
 
 def test_every_route_needs_a_login_and_the_site(owner):
     b = join(owner, make(owner))
     # A new route must be added to POSTS, or here with a reason. /photos is in main.py.
     assert {r.path.removeprefix('/rakan-api') for r in rakan_api.router.routes} == {
-        *POSTS, '/me', '/login', '/logout', '/link', '/password', '/forgot'}
+        *POSTS, '/me', '/notices', '/login', '/logout', '/link', '/password', '/forgot'}
     for path, body in POSTS.items():
         assert Browser().post(path, body).status_code == 401, path
         for bad in ({}, {'X-Rakan': '1'}, {**R, 'Origin': 'https://evil.example'},

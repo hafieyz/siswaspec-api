@@ -137,6 +137,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-28_rakan_no_shop.sql` | Lets a partner shop have no premises: `reach` takes the place of the address and the position. Until it has run, students and shops see no change, but the owner's Rakan changes and requests answer 503 |
 | `2026-12-28_bot_key.sql` | Adds the table for OpenBot's key and two admin log actions. The bot routes answer 503 until it has been run |
 | `2026-12-28_ssm_certificate.sql` | Adds the SSM certificate of partner shops: the file that waits, the dates of the last check, and five admin log actions. Until it has run, no shop is asked for one and none is needed to publish; the certificate routes answer 503 |
+| `2026-12-29_shop_bell.sql` | Adds the bell on a partner shop's page: its notices, the owner's messages, and two admin log actions. Until it has run, no notice is saved and everything else works; the bell's and the messages' routes answer 503 |
 
 ## Reported posts
 
@@ -261,6 +262,10 @@ its card shows once the owner publishes it. Design: the site repo,
   card never goes off by itself. The owner alone gets a link to the file, for 10
   minutes. Files nobody checked go after 30 days. Design: the site repo,
   `docs/specs/ssm-certificate.md`.
+- `rakan_notices.py`: the bell on the shop's page. A notice is saved together with
+  the owner's action and says what happened; only the kind and the facts are kept,
+  and the page writes the words. The owner can also write to one shop or to every
+  live one. Kept for 90 days. Design: the site repo, `docs/specs/shop-bell.md`.
 - `partner_badge.py`: the small page behind the badge code a shop puts on its
   own website. The site forwards `/lencana` to it. Its fonts come from the site,
   so it looks right only there.

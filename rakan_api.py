@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_valid
 
 import photo_store
 import rakan_login as login
+import rakan_notices as notices
 import rakan_partners as partners
 import rakan_requests as requests
 import rakan_rules as rules
@@ -178,6 +179,22 @@ def me(row: Shop):
     return out
 
 
+# --------------------------------------------------------------- the bell ---
+@router.get('/notices', dependencies=[Depends(shop_errors)])
+def bell(row: Shop):
+    return {'notices': [{**n, 'at': iso_dt(n['at'])} for n in notices.of(row['id'])]}
+
+
+class SeenIn(BaseModel):
+    ids: list[int] = Field(max_length=notices.MOST)
+
+
+@router.post('/notices/seen', status_code=204, dependencies=WRITE)
+def notices_seen(row: Shop, body: SeenIn):
+    notices.seen(row['id'], body.ids)
+
+
+# ------------------------------------------------------- what it may change ---
 class HoursIn(BaseModel):
     hours: rules.Hours
 

@@ -27,6 +27,7 @@ import photo_store
 import rakan_applications
 import rakan_certificates as certificates
 import rakan_login
+import rakan_notices as notices
 import rakan_requests
 import rakan_rules as rules
 
@@ -182,8 +183,12 @@ def save_details(pid: str, details: dict) -> None:
         row = set_(conn, pid, **{**details, 'reach': _json(details['reach'])},
                    ssm_key=rules.ssm_key(details['ssm']), **checked)
         _check_room(conn, row)
+        if state(row) == 'live' and any(row[k] != old[k] for k in ('address', 'lat', 'lon', 'reach')):
+            notices.add(conn, pid, 'changed')
         if details['contact_phone'] != old['contact_phone']:
             changed_number(conn, row)
+            if row['password_hash']:
+                notices.add(conn, pid, 'number')
 
 
 def move(conn, pid: str, place: str, address: str | None = None, lat: float | None = None,
@@ -219,6 +224,12 @@ def save_draft(pid: str, rev: int, content: rules.Content) -> int:
     return row['rev']
 
 
+def changed_parts(row: dict) -> list[str]:
+    """What the draft has that students don't see yet. None before going live."""
+    return [k for k in ('name', 'photos', 'services', 'offer')
+            if row['live'] and row['draft'][k] != row['live'][k]]
+
+
 def reject(pid: str, rev: int, reason: str | None) -> None:
     """Answer the shop's changes with a reason, or put them back in the list
     (undo) with none. Draft and live stay as they are."""
@@ -229,6 +240,11 @@ def reject(pid: str, rev: int, reason: str | None) -> None:
         if row['status'] == 'ended' or not (row['sent_at'] if reason else row['reject_reason']):
             raise NotFound
         set_(conn, pid, sent_at=None if reason else rules.now(), reject_reason=reason)
+        if reason:
+            notices.add(conn, pid, 'rejected', f'changes:{rev}', reason=reason,
+                        parts=changed_parts(row), first=state(row) != 'live')
+        else:
+            notices.take_back(conn, pid, f'changes:{rev}')
 
 
 def missing_for(row: dict) -> list[str]:
@@ -255,6 +271,12 @@ def publish(pid: str, rev: int) -> None:
             raise DatePassed
         if row['status'] == 'ended' and row['password_hash']:
             rakan_login.check_number_free(conn, {**row, 'status': 'published'})
+        if state(row) != 'live':
+            notices.add(conn, pid, 'live')
+        elif row['sent_at'] and changed_parts(row):
+            notices.add(conn, pid, 'approved', parts=changed_parts(row))
+        elif row['sent_at'] or row['draft'] != row['live']:
+            notices.add(conn, pid, 'changed')
         conn.execute('update partners set published_at = now() where id = %s', (pid,))
         row = set_(conn, pid, status='published', live=Jsonb(row['draft']), ended_on=None,
                    starts_on=row['starts_on'] or day, ends_on=ends,
@@ -267,7 +289,10 @@ def publish(pid: str, rev: int) -> None:
 def hide(pid: str) -> None:
     """Off the site, dates kept. An ended partner stays ended."""
     with db.pool().connection() as conn:
-        if get(conn, pid)['status'] == 'published':
+        row = get(conn, pid)
+        if state(row) == 'live':
+            notices.add(conn, pid, 'hidden')
+        if row['status'] == 'published':
             mark_gone(conn, set_(conn, pid, status='draft', live=None))
     delete_gone(pid)
 
@@ -287,9 +312,11 @@ def set_term(pid: str, plan: str, amount_rm: int | None, paid_on: date | None,
              ends_on: date) -> None:
     with db.pool().connection() as conn:
         one_at_a_time(conn)
-        get(conn, pid)
-        _check_room(conn, set_(conn, pid, plan=plan, amount_rm=amount_rm, paid_on=paid_on,
-                               ends_on=ends_on))
+        old = get(conn, pid)
+        row = set_(conn, pid, plan=plan, amount_rm=amount_rm, paid_on=paid_on, ends_on=ends_on)
+        _check_room(conn, row)
+        if state(row) == 'live' and ends_on != old['ends_on']:
+            notices.add(conn, pid, 'term', on=str(ends_on), earlier=ends_on < old['ends_on'])
 
 
 def delete(pid: str) -> None:
@@ -528,5 +555,8 @@ def housekeeping() -> None:
         with db.pool().connection() as conn:
             rakan_login.delete_old(conn)
             rakan_requests.delete_old(conn, day)
+        with db.pool().connection() as conn:
+            notices.remind(conn, day)
+            notices.delete_old(conn, day)
     except Exception:
         log.exception('rakan: daily tidy-up failed')

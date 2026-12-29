@@ -44,6 +44,12 @@ def line(v: str) -> str:
     return ' '.join(kept.split())
 
 
+def lines(v: str) -> str:
+    """The same, line by line, with at most one empty line in between."""
+    kept = '\n'.join(line(x) for x in re.split(r'\r\n|\r|\n', v))
+    return re.sub(r'\n{3,}', '\n\n', kept).strip()
+
+
 def mobile(v: str) -> str:
     """A Malaysian number as digits from 60, whichever way it was typed."""
     digits = re.sub(r'[\s()+.-]', '', v)
@@ -91,6 +97,11 @@ def tidy(v):
 
 def text(most: int):
     return Annotated[str, BeforeValidator(tidy), Field(min_length=1, max_length=most)]
+
+
+def long_text(most: int):
+    return Annotated[str, BeforeValidator(lambda v: lines(v) if isinstance(v, str) else v),
+                     Field(min_length=1, max_length=most)]
 
 
 Mobile = Annotated[str, Field(max_length=30), AfterValidator(mobile)]
