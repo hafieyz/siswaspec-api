@@ -579,6 +579,109 @@ def test_number_already_used_by_another_shop(owner):
     assert pa.page()['loginPhone'] == '60199999999' and len(open_requests(owner)) == 1
 
 
+# The login number is also the card's, unless the card has its own.
+WAS, NEXT = '60199999999', '60122222222'
+CARD_NUMBERS = [
+    ({'whatsapp': WAS, 'phone': None}, {'whatsapp': NEXT, 'phone': None}),
+    ({'whatsapp': WAS, 'phone': WAS}, {'whatsapp': NEXT, 'phone': NEXT}),
+    ({'whatsapp': WAS, 'phone': '60300000000'}, {'whatsapp': NEXT, 'phone': '60300000000'}),
+    ({'whatsapp': '60160000000', 'phone': WAS}, {'whatsapp': '60160000000', 'phone': NEXT}),
+    ({'whatsapp': '60160000000', 'phone': None}, {'whatsapp': '60160000000', 'phone': None})]
+
+
+def numbers(card):
+    return {k: card[k] for k in ('whatsapp', 'phone')}
+
+
+def ask_number(b, owner, phone=NEXT):
+    assert b.post('/requests', {'kind': 'number', 'phone': phone}).status_code == 202
+    return f"/requests/{open_requests(owner)[0]['id']}"
+
+
+def by_the_owner(owner, pid, b):
+    return owner(f'/partners/{pid}/details', {**DETAILS, 'contactPhone': NEXT})
+
+
+def by_request(owner, pid, b):
+    return owner(ask_number(b, owner), {'status': 'done'})
+
+
+@pytest.mark.parametrize('change', [by_the_owner, by_request])
+@pytest.mark.parametrize('before,after', CARD_NUMBERS)
+def test_the_card_goes_along_with_the_login(owner, client, change, before, after):
+    pid = make(owner, content={**CONTENT, **before})
+    b = join(owner, pid)
+    rev = one(owner, pid)['rev']
+    assert change(owner, pid, b).status_code == 200
+    p = one(owner, pid)
+    assert p['contactPhone'] == NEXT and p['changed'] is False
+    assert numbers(p['draft']) == numbers(cards(client)[0]) == after
+    # A page that still shows the old card can't put the old number back.
+    assert p['rev'] == rev + (before != after)
+
+
+def test_a_number_waiting_in_the_draft_goes_along(owner, client):
+    pid = make(owner, content={**CONTENT, 'whatsapp': WAS})
+    draft = {**one(owner, pid)['draft'], 'whatsapp': '60160000000'}
+    owner(f'/partners/{pid}/draft', {'rev': one(owner, pid)['rev'], 'content': draft})
+    by_the_owner(owner, pid, None)
+    assert one(owner, pid)['draft']['whatsapp'] == '60160000000'  # the owner's next number for the card
+    assert cards(client)[0]['whatsapp'] == NEXT
+
+
+def test_details_without_a_new_number_leave_the_card(owner):
+    pid = make(owner, content={**CONTENT, 'whatsapp': WAS})
+    p = one(owner, pid)
+    owner(f'/partners/{pid}/details', {**DETAILS, 'notes': 'lain'})
+    assert one(owner, pid) == {**p, 'notes': 'lain'}
+
+
+def test_a_number_in_use_changes_nothing(owner):
+    pid, other = make(owner, content={**CONTENT, 'whatsapp': WAS}), make(owner, contactPhone=NEXT)
+    b = join(owner, pid)
+    join(owner, other, 'kedai-contoh-2')
+    ask_number(b, owner)
+    p = one(owner, pid)
+    r = by_the_owner(owner, pid, b)
+    assert (r.status_code, r.json()['detail']) == (409, 'number in use')
+    assert one(owner, pid) == p and len(open_requests(owner)) == 1
+
+
+def test_typing_the_asked_number_answers_the_request(owner):
+    pid = make(owner)
+    b = join(owner, pid)
+    path = ask_number(b, owner)
+    by_the_owner(owner, pid, b)
+    assert open_requests(owner) == [] and b.page()['requests'] == []
+    assert owner(path, {'status': 'open'}).status_code == 404  # done, not dismissed
+
+
+def test_another_number_leaves_the_request_open(owner):
+    pid = make(owner)
+    b = join(owner, pid)
+    ask_number(b, owner, '60133333333')
+    by_the_owner(owner, pid, b)
+    assert [r['value'] for r in open_requests(owner)] == ['60133333333']
+
+
+def test_a_lost_phone_is_logged_out(owner):
+    pid, other = make(owner), make(owner, contactPhone='017-777 7777')
+    b, c = join(owner, pid), join(owner, other)
+    path = ask_number(b, owner)
+    for bad in ({'status': 'dismissed', 'logout': True}, {'status': 'done', 'logout': 'maybe'}):
+        assert owner(path, bad).status_code == 422
+    assert owner(path, {'status': 'done', 'logout': True}).status_code == 200
+    assert b.me().status_code == 401 and c.me().status_code == 200
+    assert log_in('012-222 2222')[1].status_code == 200
+    assert [a['action'] for a in owner('/log').json()[:2]] == ['partner-logout', 'partner-request']
+
+
+def test_a_new_number_alone_keeps_the_shop_logged_in(owner):
+    b = join(owner, make(owner))
+    assert owner(ask_number(b, owner), {'status': 'done'}).status_code == 200
+    assert b.page()['loginPhone'] == NEXT
+
+
 def test_address_request_and_undo_clash(owner):
     pid = make(owner)
     b = join(owner, pid)

@@ -136,8 +136,7 @@ def test_ending_says_nothing(quiet, owner):  # noqa: F811
 
 @pytest.mark.parametrize('new,kinds', [
     ({'notes': 'lain', 'contactName': 'Lain'}, []), ({'address': '9, Jalan Lain'}, ['changed']),
-    ({'lat': 3.13}, ['changed']), ({'contactPhone': '018-888 8888'}, ['number']),
-    ({'address': '9, Jalan Lain', 'contactPhone': '018-888 8888'}, ['number', 'changed'])])
+    ({'lat': 3.13}, ['changed'])])
 def test_details_the_owner_changes(quiet, owner, new, kinds):  # noqa: F811
     assert owner(f'/partners/{quiet.pid}/details', {**DETAILS, **new}).status_code == 200
     assert told(quiet) == [{'kind': k} for k in kinds]
@@ -189,10 +188,33 @@ def test_service_area(owner, clock):  # noqa: F811
     assert told(b)[0] == {'kind': 'addressNo', 'reach': True}
 
 
-def test_number(quiet, owner):  # noqa: F811
+def new_number(owner, pid):  # noqa: F811
+    return owner(f'/partners/{pid}/details', {**DETAILS, 'contactPhone': '018-888 8888'})
+
+
+@pytest.mark.parametrize('whatsapp,card', [('019-999 9999', True), ('016-000 0000', False)])
+def test_number(quiet, owner, whatsapp, card):  # noqa: F811
+    edit(owner, quiet.pid, whatsapp=whatsapp)
+    publish(owner, quiet.pid)
+    run('delete from partner_notices')
     rid = asked(quiet, owner, kind='number', phone='018-888 8888')
     owner(f'/requests/{rid}', {'status': 'done'})
-    assert told(quiet) == [{'kind': 'number'}]
+    assert told(quiet) == [{'kind': 'number', 'card': card}]
+
+
+@pytest.mark.parametrize('whatsapp,card', [('019-999 9999', True), ('016-000 0000', False)])
+def test_number_the_owner_changes(quiet, owner, whatsapp, card):  # noqa: F811
+    edit(owner, quiet.pid, whatsapp=whatsapp)
+    publish(owner, quiet.pid)
+    run('delete from partner_notices')
+    asked(quiet, owner, kind='number', phone='018-888 8888')
+    assert new_number(owner, quiet.pid).status_code == 200
+    assert told(quiet) == [{'kind': 'number', 'card': card}]  # once, though it also answers the request
+
+
+def test_number_and_address_together(quiet, owner):  # noqa: F811
+    owner(f'/partners/{quiet.pid}/details', {**DETAILS, 'address': '9, Jalan Lain', 'contactPhone': '018-888 8888'})
+    assert [n['kind'] for n in told(quiet)] == ['number', 'changed']
 
 
 @pytest.mark.parametrize('body,no', [
