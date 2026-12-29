@@ -138,6 +138,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-28_bot_key.sql` | Adds the table for OpenBot's key and two admin log actions. The bot routes answer 503 until it has been run |
 | `2026-12-28_ssm_certificate.sql` | Adds the SSM certificate of partner shops: the file that waits, the dates of the last check, and five admin log actions. Until it has run, no shop is asked for one and none is needed to publish; the certificate routes answer 503 |
 | `2026-12-29_shop_bell.sql` | Adds the bell on a partner shop's page: its notices, the owner's messages, and two admin log actions. Until it has run, no notice is saved and everything else works; the bell's and the messages' routes answer 503 |
+| `2026-12-30_shop_links.sql` | Lets `shop_taps` count two more buttons on a partner's card: its website and its social media. Until it has run, those two taps answer 503 and everything else works |
 
 ## Reported posts
 

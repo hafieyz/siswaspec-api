@@ -34,7 +34,7 @@ import rakan_rules as rules
 log = logging.getLogger('siswaspec')
 
 KEEP_MONTHS = 12  # after the end: then private details and photos are deleted
-TAP_KINDS = ('open', 'code', 'whatsapp', 'directions', 'phone')
+TAP_KINDS = ('open', 'code', 'whatsapp', 'directions', 'phone', 'website', 'social')
 _LOCK = 20261225  # any fixed number: pg_advisory_xact_lock
 
 
@@ -119,7 +119,7 @@ def _insert(conn, d: dict, draft: dict, agreed_on: date, address_checked: bool) 
             (pid, d['shop_id'], d['contact_name'], d['contact_phone'], d['ssm'],
              rules.ssm_key(d['ssm']), d['address'], d['lat'], d['lon'], _json(d['reach']),
              d.get('notes', ''), agreed_on, day, day if address_checked else None,
-             Jsonb(draft))).fetchone()
+             Jsonb(rules.stored(draft)))).fetchone()
     except UniqueViolation:
         raise Taken
     _check_room(conn, row, count_drafts=True)
@@ -237,7 +237,7 @@ def save_draft(pid: str, rev: int, content: rules.Content) -> int:
     with db.pool().connection() as conn:
         if get(conn, pid)['rev'] != rev:
             raise Stale
-        draft = content.model_dump(mode='json')
+        draft = rules.stored(content.model_dump(mode='json'))
         check_photos(conn, pid, draft['photos'])
         row = set_(conn, pid, draft=Jsonb(draft), rev=rev + 1)
         mark_gone(conn, row)
@@ -247,8 +247,8 @@ def save_draft(pid: str, rev: int, content: rules.Content) -> int:
 
 def changed_parts(row: dict) -> list[str]:
     """What the draft has that students don't see yet. None before going live."""
-    return [k for k in ('name', 'photos', 'services', 'offer')
-            if row['live'] and row['draft'][k] != row['live'][k]]
+    return [k for k in ('name', 'photos', 'services', 'offer', 'links')
+            if row['live'] and row['draft'].get(k) != row['live'].get(k)]
 
 
 def reject(pid: str, rev: int, reason: str | None) -> None:

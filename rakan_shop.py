@@ -1,10 +1,11 @@
 """What a shop may do to its own page.
 
   * At once: hours, phone for calls, closing dates, "prices still right". These
-    go into draft and live together.
-  * After the owner's check: name, services and prices, photos, offer. They go
-    into draft only; sending sets sent_at. The owner approves by publishing the
-    draft he looked at (rakan_partners.publish), or rejects with a reason.
+    go into draft and live together. A link taken out also leaves both.
+  * After the owner's check: name, services and prices, photos, offer, and links
+    that are new or different. They go into draft only; sending sets sent_at.
+    The owner approves by publishing the draft they looked at
+    (rakan_partners.publish), or rejects with a reason.
   * The SSM certificate: a file that waits for the owner's check
     (rakan_certificates). A shop that is not live yet sends one before it can
     send its page; it does not wait for the check.
@@ -105,12 +106,13 @@ def reopen(pid: str) -> None:
 
 # ---------------------------------------------------------- after the check ---
 def save(pid: str, rev: int, changes: dict, send: bool) -> int:
-    """changes: some of name, services, photos and offer, as plain JSON."""
+    """changes: some of name, services, photos, offer and links, as plain JSON."""
     with db.pool().connection() as conn:
         row = _open(conn, pid)
         if row['rev'] != rev:
             raise partners.Stale
-        draft = {**row['draft'], **changes}
+        draft = rules.stored({**row['draft'], **changes})
+        live = _without_emptied(row['live'], changes)
         partners.check_photos(conn, pid, draft['photos'])
         if draft['services'] != row['draft']['services']:
             draft['pricesOn'] = _prices_on(row, draft['services'])
@@ -122,10 +124,22 @@ def save(pid: str, rev: int, changes: dict, send: bool) -> int:
             if draft == row['live']:
                 raise NothingNew
             values = {'sent_at': rules.now(), 'reject_reason': None}
+        if draft == live:  # what is left needs no check
+            values = {'sent_at': None, 'reject_reason': None}
+        if live != row['live']:
+            values['live'] = Jsonb(live)
         row = partners.set_(conn, pid, draft=Jsonb(draft), rev=rev + 1, **values)
         partners.mark_gone(conn, row)
     partners.delete_gone(pid)
     return row['rev']
+
+
+def _without_emptied(live: dict | None, changes: dict) -> dict | None:
+    """The live card without the links that the shop just took out."""
+    if not live or 'links' not in changes:
+        return live
+    left = {k: v for k, v in live.get('links', {}).items() if k in changes['links']}
+    return rules.stored({**live, 'links': left})
 
 
 def _prices_on(row: dict, services: list[dict]) -> str | None:
