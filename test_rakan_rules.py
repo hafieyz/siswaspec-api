@@ -96,7 +96,8 @@ def test_card_refuses(bad):
 
 @pytest.mark.parametrize('kind,kept', [
     ('website', 'https://kedaicontoh.com.my'), ('website', 'https://www.kedaicontoh.my/servis/laptop-1'),
-    ('website', 'https://kedai.contoh.site/%E5%BA%97'), ('facebook', 'kedaicontoh'),
+    ('website', 'https://kedai.contoh.site/%E5%BA%97'), ('website', 'https://facebook.com.my'),
+    ('facebook', 'kedaicontoh'),
     ('facebook', 'Kedai-Contoh-100123'), ('facebook', 'profile.php?id=100123'),
     ('facebook', 'share/1AbCdEf'), ('facebook', 'p/Kedai-Contoh-100123'),
     ('facebook', 'people/Kedai-Contoh/100123'), ('instagram', 'kedai.contoh_1'),
@@ -116,7 +117,7 @@ def test_links_in_the_form_the_site_keeps(kind, kept):
     ('website', 'https://www.instagram.com/kedaicontoh'), ('website', 'https://m.facebook.com/kedaicontoh'),
     ('website', 'https://www.threads.net/@kedaicontoh'), ('website', 'https://vt.tiktok.com/abc'),
     ('website', 'https://shopee.com.my/kedaicontoh'), ('website', 'https://www.lazada.com.my/shop/x'),
-    ('facebook', 'https://facebook.com/kedaicontoh'), ('facebook', '../login'), ('facebook', 'share/p/1AbCdEf'),
+    ('facebook', 'https://facebook.com/kedaicontoh'), ('facebook', '../login'), ('facebook', '..'), ('facebook', 'share/p/1AbCdEf'),
     ('facebook', 'kedai?x=1'), ('instagram', '@kedaicontoh'), ('instagram', 'kedai/contoh'),
     ('threads', 'kedai contoh'), ('tiktok', 'kedai\n'), ('tiktok', ''), ('shopee', 'kedaicontoh')])
 def test_links_refused(kind, bad):

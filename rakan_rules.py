@@ -207,9 +207,9 @@ class Photo(Strict):
 # The form the site's shop-links.js keeps a link in. Update both together.
 _WEBSITE = re.compile(r"https://((?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+)(?:/[\w.~!$&'()*+,;=:@%/-]*(?<!/))?",
                       re.ASCII)
-_NOT_A_WEBSITE = re.compile(r'(?:^|\.)(?:(?:facebook|fb|instagram|tiktok)\.com|threads\.(?:com|net)|'
-                            r'(?:shopee|lazada|shp)\..+)')
-_FACEBOOK = re.compile(r'[\w.%-]+|profile\.php\?id=\d+|(?:share|p)/[\w.%-]{2,}|'
+_NOT_A_WEBSITE = re.compile(r'(?:^|\.)(?:(?:(?:facebook|fb|instagram|tiktok)\.com|threads\.(?:com|net))$|'
+                            r'(?:shopee|lazada|shp)\.)')
+_FACEBOOK = re.compile(r'[\w%][\w.%-]*|profile\.php\?id=\d+|(?:share|p)/[\w.%-]{2,}|'
                        r'(?:people|pages)/[\w.%-]+/\d+', re.ASCII)
 _ACCOUNT = re.compile(r'[\w.]{1,50}', re.ASCII)
 
