@@ -473,6 +473,97 @@ def test_putting_a_price_back_keeps_its_date(shop):
     assert shop.page()['draft'] == live
 
 
+# -------------------------------------------------------------------- links ---
+LINKS = {'website': 'https://kedaicontoh.com.my', 'instagram': 'kedaicontoh', 'threads': 'kedaicontoh'}
+
+
+def approve(owner, shop):
+    assert owner(f'/partners/{shop.pid}/publish', {'rev': one(owner, shop.pid)['rev']}).status_code == 200
+
+
+def test_links_wait_for_the_owner(shop, owner, client):
+    assert not cards(client)[0]['links']
+    assert shop.draft({'links': LINKS}).status_code == 200
+    p = one(owner, shop.pid)
+    assert p['sentAt'] and p['changed'] and p['draft']['links'] == LINKS and not cards(client)[0]['links']
+    approve(owner, shop)
+    assert cards(client)[0]['links'] == LINKS and shop.page()['sentAt'] is None
+    # A changed one: students keep the old one until it is checked.
+    shop.draft({'links': {**LINKS, 'instagram': 'kedai.baharu'}})
+    assert cards(client)[0]['links'] == LINKS and shop.page()['sentAt']
+
+
+def test_an_emptied_link_leaves_the_card_at_once(shop, owner, client):
+    shop.draft({'links': LINKS})
+    approve(owner, shop)
+    seen = one(owner, shop.pid)['rev']
+    assert shop.draft({'links': {'instagram': 'kedaicontoh', 'threads': None}}, send=False).status_code == 200
+    assert cards(client)[0]['links'] == {'instagram': 'kedaicontoh'}
+    page = shop.page()
+    assert page['draft'] == page['live'] and page['sentAt'] is None and page['rev'] > seen
+    # With a new one next to it: only the new one waits.
+    assert shop.draft({'links': {'tiktok': 'kedaicontoh'}}).status_code == 200
+    assert not cards(client)[0]['links'] and shop.page()['sentAt']
+    approve(owner, shop)
+    assert cards(client)[0]['links'] == {'tiktok': 'kedaicontoh'}
+    # Also when the page asks to send it: gone, and nothing waits.
+    assert shop.draft({'links': {}}, send=True).status_code == 200
+    assert not cards(client)[0]['links'] and shop.page()['sentAt'] is None
+    assert shop.draft({'links': {}}).json()['detail'] == 'nothing new'
+
+
+def test_an_emptied_link_does_not_send_or_answer_anything_else(shop, owner, client):
+    shop.draft({'links': LINKS})
+    approve(owner, shop)
+    shop.draft({'name': 'Nama Baharu'}, send=False)
+    shop.draft({'links': {}}, send=False)
+    page = shop.page()
+    assert page['sentAt'] is None and page['draft']['name'] == 'Nama Baharu' != page['live']['name']
+    shop.draft({'name': 'Nama Baharu', 'links': LINKS})
+    shop.draft({'links': {}}, send=False)
+    assert shop.page()['sentAt']  # the name still waits
+    owner(f'/partners/{shop.pid}/reject', {'rev': one(owner, shop.pid)['rev'], 'reason': 'Nama lain.'})
+    shop.draft({'links': {}}, send=False)
+    assert shop.page()['rejectReason'] == 'Nama lain.'
+
+
+def test_taking_back_a_link_that_waits(shop, owner):
+    shop.draft({'links': LINKS})
+    assert shop.draft({'links': {}}, send=False).status_code == 200
+    page = shop.page()
+    assert page['sentAt'] is None and page['draft'] == page['live']
+    assert owner('/overview').json()['rakan']['changes'] == 0
+
+
+def test_other_parts_leave_the_links_alone(shop, owner, client):
+    shop.draft({'links': LINKS})
+    approve(owner, shop)
+    p = one(owner, shop.pid)
+    # The owner takes one off in the card form; that waits for Publish.
+    owner(f'/partners/{shop.pid}/draft', {'rev': p['rev'], 'content': {**p['draft'], 'links': {'website': LINKS['website']}}})
+    shop.draft({'name': 'Nama Baharu'})
+    assert cards(client)[0]['links'] == LINKS
+    approve(owner, shop)
+    assert cards(client)[0]['links'] == {'website': LINKS['website']}
+
+
+def test_a_card_from_before_links_is_not_changed(shop, owner):
+    run("update partners set live = live - 'links', draft = draft - 'links'")
+    p = one(owner, shop.pid)
+    owner(f'/partners/{shop.pid}/draft', {'rev': p['rev'], 'content': p['draft']})
+    assert one(owner, shop.pid)['changed'] is False
+    assert shop.draft({'links': {}}).json()['detail'] == 'nothing new'
+
+
+def test_a_new_shop_saves_links_without_sending(owner, client, store):
+    pid = make(owner, content=None, publish=False)
+    b = join(owner, pid)
+    assert 'links' not in b.page()['draft']  # like every card without any
+    assert b.draft({'links': LINKS}, send=False).status_code == 200
+    page = b.page()
+    assert page['draft']['links'] == LINKS and page['sentAt'] is None and 'links' not in page['missing']
+
+
 # ------------------------------------------------------------ end, own totals ---
 def test_an_ended_shop_looks_but_does_not_edit(shop, owner):
     shop.draft({'services': NEW})
@@ -503,7 +594,8 @@ def test_totals_are_the_shops_own(owner):
     run("update partners set created_at = now() - interval '200 days'")
     run('insert into shop_taps (day, shop_id, kind, count) values (%s, %s, %s, 7), (%s, %s, %s, 9)',
         day, 'kedai-contoh', 'open', day, 'kedai-lain', 'open')
-    assert a.page()['taps']['thisMonth'] == {'open': 7, 'code': 0, 'whatsapp': 0, 'directions': 0, 'phone': 0}
+    assert a.page()['taps']['thisMonth'] == {'open': 7, 'code': 0, 'whatsapp': 0, 'directions': 0, 'phone': 0,
+                                             'website': 0, 'social': 0}
     # The listing passes to another partner: neither sees the other's days.
     owner(f'/partners/{old}/end', {})
     run('update partners set ended_on = %s where id = %s', day - timedelta(days=1), old)

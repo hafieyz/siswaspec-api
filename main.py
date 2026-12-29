@@ -577,7 +577,7 @@ def report_question(request: Request, question_id: str):
 @limiter.shared_limit(TAP_LIMIT, scope='tap')
 def tap_shop(request: Request,
              shop_id: Annotated[str, Path(pattern=r'^[a-z0-9][a-z0-9-]{1,59}$')],
-             kind: Literal['directions', 'phone', 'whatsapp', 'open', 'code']):
+             kind: Literal['directions', 'phone', 'whatsapp', 'open', 'code', 'website', 'social']):
     # Always 204, also when a cap left the tap out: the page ignores the reply.
     if kind not in ('directions', 'phone'):  # only a partner's card has these
         try:
@@ -587,8 +587,8 @@ def tap_shop(request: Request,
             return
     try:
         shop_taps.record(shop_id, kind, client_ip(request))
-    except psycopg.errors.UndefinedTable:
-        log.error('shop taps: table missing; run migrations/2026-12-24_shop_taps.sql')
+    except (psycopg.errors.UndefinedTable, psycopg.errors.CheckViolation):
+        log.error('shop taps: run migrations/2026-12-24_shop_taps.sql and 2026-12-30_shop_links.sql')
         raise HTTPException(status_code=503, detail='shop taps not available yet')
 
 

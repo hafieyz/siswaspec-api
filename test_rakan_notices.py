@@ -81,6 +81,15 @@ def test_changes_approved(quiet, owner):  # noqa: F811
     assert told(quiet) == [{'kind': 'approved', 'parts': ['name', 'offer']}]
 
 
+def test_links_approved_and_taken_off(quiet, owner):  # noqa: F811
+    quiet.draft({'links': {'website': 'https://kedaicontoh.com.my'}})
+    publish(owner, quiet.pid)
+    assert told(quiet) == [{'kind': 'approved', 'parts': ['links']}]
+    run('delete from partner_notices')
+    quiet.draft({'links': {}}, send=False)
+    assert told(quiet) == []  # the shop did that itself
+
+
 def test_changes_by_the_owner(quiet, owner):  # noqa: F811
     edit(owner, quiet.pid, name='Kedai C')
     assert told(quiet) == []  # a saved draft is not public

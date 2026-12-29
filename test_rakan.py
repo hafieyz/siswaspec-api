@@ -506,11 +506,12 @@ def test_partner_taps_need_a_live_partner(client, owner):
     pid = make(owner, publish=False)
     listed = make(owner, shopId='o-n1')
     for shop in (pid, listed, 'o-n1', 'o-n2'):
-        for kind in ('whatsapp', 'open', 'code'):
+        for kind in ('whatsapp', 'open', 'code', 'website', 'social'):
             assert tap(client, shop, kind) == 204
     assert {r['shop_id'] for r in run('select shop_id from shop_taps')} == {'o-n1'}
     p = one(owner, listed)
-    assert p['taps']['thisMonth'] == {'open': 1, 'code': 1, 'whatsapp': 1, 'directions': 0, 'phone': 0}
+    assert p['taps']['thisMonth'] == {'open': 1, 'code': 1, 'whatsapp': 1, 'directions': 0, 'phone': 0,
+                                      'website': 1, 'social': 1}
     assert p['taps']['lastMonth']['open'] == 0
 
 

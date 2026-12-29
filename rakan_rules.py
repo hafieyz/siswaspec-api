@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Annotated, Literal, Optional
 
 from pydantic import (AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field,
-                      model_validator)
+                      model_serializer, model_validator)
 
 MYT = timezone(timedelta(hours=8))  # Malaysia has no daylight saving
 NEAR_KM = 10
@@ -204,6 +204,50 @@ class Photo(Strict):
     label: PhotoLabel
 
 
+# The form the site's shop-links.js keeps a link in. Update both together.
+_WEBSITE = re.compile(r"https://((?:[a-z0-9-]+\.)+[a-z][a-z0-9-]+)(?:/[\w.~!$&'()*+,;=:@%/-]*(?<!/))?",
+                      re.ASCII)
+_NOT_A_WEBSITE = re.compile(r'(?:^|\.)(?:(?:(?:facebook|fb|instagram|tiktok)\.com|threads\.(?:com|net))$|'
+                            r'(?:shopee|lazada|shp)\.)')
+_FACEBOOK = re.compile(r'[\w%][\w.%-]*|profile\.php\?id=\d+|(?:share|p)/[\w.%-]{2,}|'
+                       r'(?:people|pages)/[\w.%-]+/\d+', re.ASCII)
+_ACCOUNT = re.compile(r'[\w.]{1,50}', re.ASCII)
+
+
+def _website(v: str) -> str:
+    m = _WEBSITE.fullmatch(v)
+    if not m or _NOT_A_WEBSITE.search(m[1]):
+        raise ValueError('not the address of a website')
+    return v
+
+
+def _kept(pattern: re.Pattern):
+    def check(v: str) -> str:
+        if not pattern.fullmatch(v):
+            raise ValueError('not an account')
+        return v
+    return Annotated[str, Field(max_length=208), AfterValidator(check)]
+
+
+class Links(Strict):
+    """A shop's own website and accounts. Only the filled ones are kept."""
+    website: Optional[Annotated[str, Field(max_length=208), AfterValidator(_website)]] = None
+    facebook: Optional[_kept(_FACEBOOK)] = None
+    instagram: Optional[_kept(_ACCOUNT)] = None
+    threads: Optional[_kept(_ACCOUNT)] = None
+    tiktok: Optional[_kept(_ACCOUNT)] = None
+
+    @model_serializer
+    def filled(self) -> dict[str, str]:
+        return {k: v for k, v in self if v is not None}
+
+
+def stored(card: dict) -> dict:
+    """A card as we keep it. One without links has no "links", like every card
+    from before them, so that comparing the two finds no change."""
+    return {k: v for k, v in card.items() if k != 'links' or v}
+
+
 def not_future(v: date) -> date:
     if v > today():
         raise ValueError('is in the future')
@@ -219,6 +263,7 @@ class ShopPart(Strict):
     services: list[Service] = Field([], max_length=len(SERVICES))
     offer: Optional[Offer] = None
     photos: list[Photo] = Field([], max_length=5)  # the first is the cover
+    links: Links = Links()
 
     @model_validator(mode='after')
     def no_repeats(self):
@@ -238,7 +283,7 @@ class Content(ShopPart):
 
 def missing(c: Content) -> list[str]:
     """What a card still needs before it can be published. The offer, phone and
-    photos are optional: the card simply leaves them out."""
+    photos are optional, and so are the links: the card simply leaves them out."""
     out = [k for k in ('name', 'place', 'hours', 'whatsapp', 'services') if not getattr(c, k)]
     if c.pricesOn is None and any(s.priceRm is not None for s in c.services):
         out.append('pricesOn')
@@ -306,6 +351,7 @@ def public_card(row: dict, day: date) -> dict:
         'id': row['id'], 'shopId': row['shop_id'], 'lat': row['lat'], 'lon': row['lon'],
         'reach': row.get('reach'),  # only for a shop without premises
         **{k: live[k] for k in ('name', 'place', 'hours', 'phone', 'whatsapp', 'offer', 'photos')},
+        'links': live.get('links'),
         'services': [{'key': s['key'], 'priceRm': None if old else s['priceRm']}
                      for s in live['services']],
         'pricesOn': None if old else live['pricesOn'],

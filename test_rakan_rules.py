@@ -94,6 +94,43 @@ def test_card_refuses(bad):
         card(**bad)
 
 
+@pytest.mark.parametrize('kind,kept', [
+    ('website', 'https://kedaicontoh.com.my'), ('website', 'https://www.kedaicontoh.my/servis/laptop-1'),
+    ('website', 'https://kedai.contoh.site/%E5%BA%97'), ('website', 'https://facebook.com.my'),
+    ('facebook', 'kedaicontoh'),
+    ('facebook', 'Kedai-Contoh-100123'), ('facebook', 'profile.php?id=100123'),
+    ('facebook', 'share/1AbCdEf'), ('facebook', 'p/Kedai-Contoh-100123'),
+    ('facebook', 'people/Kedai-Contoh/100123'), ('instagram', 'kedai.contoh_1'),
+    ('threads', 'kedai.my'), ('tiktok', 'kedaicontoh')])
+def test_links_in_the_form_the_site_keeps(kind, kept):
+    assert card(links={kind: kept}).model_dump(mode='json')['links'] == {kind: kept}
+
+
+@pytest.mark.parametrize('kind,bad', [
+    ('website', 'http://kedaicontoh.com.my'), ('website', 'javascript:alert(1)'), ('website', 'kedaicontoh.com.my'),
+    ('website', 'https://kedaicontoh.com.my/'), ('website', 'https://kedaicontoh.com.my/?ref=1'),
+    ('website', 'https://kedaicontoh.com.my/#a'), ('website', 'https://a@kedaicontoh.com.my'),
+    ('website', 'https://kedaicontoh.com.my:8080'), ('website', 'https://10.20.30.40'),
+    ('website', 'https://localhost'), ('website', 'https://Kedai.com'), ('website', 'https://kedai.com/a b'),
+    ('website', 'https://kedai.com/"onclick'), ('website', 'https://kedai.com\n'),
+    ('website', 'https://kedai.com/' + 'x' * 200),
+    ('website', 'https://www.instagram.com/kedaicontoh'), ('website', 'https://m.facebook.com/kedaicontoh'),
+    ('website', 'https://www.threads.net/@kedaicontoh'), ('website', 'https://vt.tiktok.com/abc'),
+    ('website', 'https://shopee.com.my/kedaicontoh'), ('website', 'https://www.lazada.com.my/shop/x'),
+    ('facebook', 'https://facebook.com/kedaicontoh'), ('facebook', '../login'), ('facebook', '..'), ('facebook', 'share/p/1AbCdEf'),
+    ('facebook', 'kedai?x=1'), ('instagram', '@kedaicontoh'), ('instagram', 'kedai/contoh'),
+    ('threads', 'kedai contoh'), ('tiktok', 'kedai\n'), ('tiktok', ''), ('shopee', 'kedaicontoh')])
+def test_links_refused(kind, bad):
+    with pytest.raises(ValidationError):
+        card(links={kind: bad})
+
+
+def test_no_links_are_not_kept():
+    assert card(links={'website': None, 'tiktok': 'kedaicontoh'}).model_dump()['links'] == {'tiktok': 'kedaicontoh'}
+    # Cards from before have no links at all; one without any looks the same.
+    assert rules.stored({'name': 'Kedai', 'links': {}}) == {'name': 'Kedai'}
+
+
 def test_months():
     assert rules.add_months(date(2026, 1, 31), 1) == date(2026, 2, 28)
     assert rules.add_months(date(2026, 12, 24), 3) == date(2027, 3, 24)
@@ -121,9 +158,12 @@ def test_live_until_seven_days_after_the_end():
 def test_public_card_has_only_these_keys():
     out = rules.public_card(row(), date(2026, 12, 30))
     assert set(out) == {'id', 'shopId', 'lat', 'lon', 'name', 'place', 'hours', 'phone', 'whatsapp',
-                        'services', 'pricesOn', 'askPrice', 'closedUntil', 'offer', 'photos', 'reach'}
+                        'services', 'pricesOn', 'askPrice', 'closedUntil', 'offer', 'photos', 'reach', 'links'}
     assert out['id'] == 'rk-1' and out['askPrice'] is False
     assert out['services'][0] == {'key': 'windows', 'priceRm': 50}
+    before = row()
+    del before['live']['links']  # a card from before links
+    assert not rules.public_card(before, date(2026, 12, 30))['links']
     assert 'RAHSIA' not in str(out) and '60199999999' not in str(out)
 
 

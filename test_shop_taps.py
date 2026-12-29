@@ -2,6 +2,7 @@
 production."""
 import contextlib
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
@@ -95,3 +96,21 @@ def test_fast_taps_are_slowed(client):
     codes = [tap(client, shop=f'o-n{i}').status_code for i in range(31)]
     assert codes[:30] == [204] * 30 and codes[30] == 429
     assert tap(client, ip='203.0.113.9').status_code == 204
+
+
+def test_links_are_not_counted_before_their_migration(client, monkeypatch):
+    monkeypatch.setattr(main.rakan_partners, 'is_live_tap_id', lambda i: True)
+    sql = Path('migrations/2026-12-30_shop_links.sql').read_text()
+    with db.pool().connection() as conn:
+        conn.execute('alter table shop_taps drop constraint shop_taps_kind_check, add constraint '
+                     "shop_taps_kind_check check (kind in ('directions', 'phone', 'whatsapp', 'open', 'code'))")
+    try:
+        assert tap(client, kind='website').status_code == 503
+        assert tap(client, kind='open').status_code == 204
+    finally:
+        with db.pool().connection() as conn:
+            conn.execute(sql)
+            conn.execute(sql)  # twice is safe
+    assert tap(client, kind='website').status_code == tap(client, kind='social').status_code == 204
+    assert tap(client, kind='shopee').status_code == 422
+    assert [r['kind'] for r in rows()] == ['open', 'social', 'website']
