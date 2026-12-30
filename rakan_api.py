@@ -17,6 +17,7 @@ from psycopg.errors import UndefinedColumn, UndefinedTable
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, model_validator
 
 import photo_store
+import rakan_branches as branches
 import rakan_login as login
 import rakan_notices as notices
 import rakan_partners as partners
@@ -82,6 +83,14 @@ def shop_errors():
         raise HTTPException(status_code=409, detail='too many photos')
     except partners.UnknownPhoto:
         raise HTTPException(status_code=422, detail='unknown photo')
+    except partners.WrongPlace:
+        raise HTTPException(status_code=422, detail='wrong kind of place')
+    except branches.Gone:
+        raise HTTPException(status_code=404, detail='not found')
+    except branches.TooMany:
+        raise HTTPException(status_code=409, detail='too many branches')
+    except branches.SameArea:
+        raise HTTPException(status_code=409, detail='same area')
     except partners.NotReady as exc:
         raise HTTPException(status_code=422, detail={'missing': exc.missing})
     except partners.NotFound:
@@ -175,7 +184,9 @@ def log_out(request: Request, response: Response):
 def me(row: Shop):
     out = shop.page(row)
     out['sentAt'] = iso_dt(out['sentAt']) if out['sentAt'] else None
-    out['photoUrls'] = partners.photo_urls(row)
+    out['photoUrls'] = partners.photo_urls(row, out['branches'])
+    for b in out['branches']:
+        b['sentAt'] = iso_dt(b['sentAt']) if b['sentAt'] else None
     return out
 
 
@@ -263,16 +274,13 @@ def phone(row: Shop, body: PhoneIn):
 
 @router.post('/closed-today', dependencies=WRITE)
 def closed_today(row: Shop, body: TodayIn):
-    if body.closed:
-        shop.close_today(row['id'])
-    else:
-        shop.reopen(row['id'])
+    shop.close(row['id'], shop.shut_today if body.closed else shop.open_again)
     return {'status': 'saved'}
 
 
 @router.post('/closing', dependencies=WRITE)
 def closing(row: Shop, body: ClosingIn):
-    shop.close_between(row['id'], body.first, body.last)
+    shop.close(row['id'], shop.shut_between(body.first, body.last))
     return {'status': 'saved'}
 
 
@@ -301,3 +309,51 @@ def ask(row: Shop, body: RequestIn):
     requests.add(row['id'], body.kind, body.address or body.area or body.phone, body.lat, body.lon,
                  body.reach and body.reach.model_dump())
     return {'accepted': True}
+
+
+# ---------------------------------------------------------------- branches ---
+class BranchIn(BaseModel):
+    branch: rules.Branch
+
+
+class NewBranchIn(BranchIn):
+    same: Literal[True]  # the same business, with the same SSM number
+
+
+class SaveBranchIn(BranchIn):
+    rev: int
+
+
+@router.post('/branches', status_code=201, dependencies=WRITE)
+def add_branch(row: Shop, body: NewBranchIn):
+    return {'id': branches.add(row['id'], body.branch.model_dump())}
+
+
+@router.post('/branches/{bid}', dependencies=WRITE)
+def save_branch(row: Shop, bid: str, body: SaveBranchIn):
+    branches.save(row['id'], bid, body.rev, body.branch.model_dump())
+    return {'status': 'saved'}
+
+
+@router.post('/branches/{bid}/discard', dependencies=WRITE)
+def discard_branch_change(row: Shop, bid: str, body: RevIn):
+    branches.discard(row['id'], bid, body.rev)
+    return {'status': 'saved'}
+
+
+@router.post('/branches/{bid}/closed-today', dependencies=WRITE)
+def branch_closed_today(row: Shop, bid: str, body: TodayIn):
+    branches.close(row['id'], bid, shop.shut_today if body.closed else shop.open_again)
+    return {'status': 'saved'}
+
+
+@router.post('/branches/{bid}/closing', dependencies=WRITE)
+def branch_closing(row: Shop, bid: str, body: ClosingIn):
+    branches.close(row['id'], bid, shop.shut_between(body.first, body.last))
+    return {'status': 'saved'}
+
+
+@router.post('/branches/{bid}/remove', dependencies=WRITE)
+def remove_branch(row: Shop, bid: str):
+    branches.remove(row['id'], bid)
+    return {'status': 'removed'}

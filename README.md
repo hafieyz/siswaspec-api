@@ -34,9 +34,9 @@ check working unchanged.
 | POST | `/api/qa/{id}/report` | none, rate-limited |
 | POST | `/api/shops/{id}/tap/{kind}` | none, rate-limited; adds one to that shop's total for the day, keeps nothing about the visitor. `directions` and `phone` for every shop; `whatsapp`, `open` and `code` count only for a live partner |
 | POST | `/api/partner-applications` | none, rate-limited; the form on Jadi Rakan |
-| GET | `/api/partners` | none; live partner cards only |
+| GET | `/api/partners` | none; live partner cards only, each with its approved branches |
 | GET | `/lencana?kedai={id}` | none, rate-limited; the badge for a live partner's own website, empty for any other |
-| GET, POST | `/rakan-api/*` | a partner shop's own login, its own page only |
+| GET, POST | `/rakan-api/*` | a partner shop's own login, its own page and branches only |
 | GET | `/api/partners/{id}/photo/{photo}?size=card\|full` | none; photos on a live card only |
 | POST | `/api/qa/answers/{id}/report` | none, rate-limited |
 | GET | `/bot-api/notices` | the key of the owner's assistant, rate-limited; reads only |
@@ -139,6 +139,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-28_ssm_certificate.sql` | Adds the SSM certificate of partner shops: the file that waits, the dates of the last check, and five admin log actions. Until it has run, no shop is asked for one and none is needed to publish; the certificate routes answer 503 |
 | `2026-12-29_shop_bell.sql` | Adds the bell on a partner shop's page: its notices, the owner's messages, and two admin log actions. Until it has run, no notice is saved and everything else works; the bell's and the messages' routes answer 503 |
 | `2026-12-30_shop_links.sql` | Lets `shop_taps` count two more buttons on a partner's card: its website and its social media. Until it has run, those two taps answer 503 and everything else works |
+| `2026-12-31_shop_branches.sql` | Adds the branches of partner shops and their photos, one more reason to reject an application, and five admin log actions. Until it has run, no shop has branches and their routes answer 503; everything else works |
 
 ## Reported posts
 
@@ -257,6 +258,13 @@ its card shows once the owner publishes it. Design: the site repo,
   No route takes a shop id: the shop is always the one that is logged in.
 - `rakan_shop.py`: hours, phone and closing dates go live at once; name, prices,
   photos and the offer wait in `draft` until the owner publishes or rejects.
+- `rakan_branches.py`: a shop's other places, up to 5. Each has its own area,
+  address, position, hours, phone, WhatsApp, photos and closed days, in a `draft`
+  and a `live` like the shop's card; the rest is the main branch's. Students see
+  one only while its shop is live. A shop takes one of a campus's 5 places,
+  however many of its branches are near. Photos wait in their own table; one that
+  was never sent goes after a day. Taps count under the branch's own id, or under
+  its listing. Design: the site repo, `docs/specs/shop-branches.md`.
 - `rakan_certificates.py`: the SSM certificate. A shop uploads one picture, the
   owner verifies or rejects it, and the file is deleted; only the dates stay.
   A card that is not live needs a checked certificate to be published. A live

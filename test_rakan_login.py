@@ -215,11 +215,15 @@ POSTS = {'/hours': {'hours': 'Mo-Su 09:00-18:00'}, '/phone': {'phone': None},
          '/closed-today': {'closed': True}, '/closing': {'first': None, 'last': None},
          '/prices-right': {}, '/draft': {'rev': 1, 'changes': {}, 'send': False},
          '/discard': {'rev': 1}, '/requests': {'kind': 'continue'}, '/notices/seen': {'ids': [1]}}
+A_BRANCH = {'place': 'Kajang', 'address': 'A', 'lat': 2.99, 'lon': 101.79, 'hours': 'Mo-Su 09:00-18:00'}
+POSTS |= {'/branches': {'branch': A_BRANCH, 'same': True}, '/branches/{bid}': {'rev': 1, 'branch': A_BRANCH},
+          '/branches/{bid}/discard': {'rev': 1}, '/branches/{bid}/closed-today': {'closed': True},
+          '/branches/{bid}/closing': {'first': None, 'last': None}, '/branches/{bid}/remove': {}}
 
 
 def test_every_route_needs_a_login_and_the_site(owner):
     b = join(owner, make(owner))
-    # A new route must be added to POSTS, or here with a reason. /photos is in main.py.
+    # A new route must be added to POSTS, or here with a reason. The uploads are in main.py.
     assert {r.path.removeprefix('/rakan-api') for r in rakan_api.router.routes} == {
         *POSTS, '/me', '/notices', '/login', '/logout', '/link', '/password', '/forgot'}
     for path, body in POSTS.items():
@@ -229,6 +233,8 @@ def test_every_route_needs_a_login_and_the_site(owner):
             assert b.post(path, body, headers=bad).status_code == 403, path
     assert Browser().post('/photos?label=front', content=jpeg(400, 300)).status_code == 401
     assert b.post('/photos?label=front', headers={}, content=b'x').status_code == 403
+    assert Browser().post('/branch-photos', content=jpeg(400, 300)).status_code == 401
+    assert b.post('/branch-photos', headers={}, content=b'x').status_code == 403
     for path in ('/login', '/link', '/password', '/forgot'):
         assert b.post(path, {}, headers={}).status_code == 403, path
     assert b.me().headers['cache-control'] == 'no-store'

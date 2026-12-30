@@ -25,6 +25,7 @@ import db
 import photo_image
 import photo_store
 import rakan_applications
+import rakan_branches as branches
 import rakan_certificates as certificates
 import rakan_login
 import rakan_notices as notices
@@ -81,19 +82,40 @@ def one_at_a_time(conn) -> None:
     conn.execute('select pg_advisory_xact_lock(%s)', (_LOCK,))
 
 
+def check_places(conn, row: dict, count_drafts: bool = False) -> None:
+    """After a change to where a shop is, its branches included: is there room,
+    and is no shop on our list two places at once? Call with one_at_a_time held."""
+    _check_room(conn, row, count_drafts)
+    # The index on partners knows nothing of branches.
+    if branches.ready(conn) and conn.execute(
+            'select 1 from (select shop_id from partners '
+            "               where status <> 'ended' and shop_id is not null "
+            '               union all select b.shop_id from partner_branches b '
+            '               join partners p on p.id = b.partner_id '
+            "               where p.status <> 'ended' and b.shop_id is not null) held "
+            'group by shop_id having count(*) > 1 limit 1').fetchone():
+        raise Taken
+
+
 def _check_room(conn, row: dict, count_drafts: bool = False) -> None:
-    """Full when a campus this shop serves would have more than its share."""
+    """Full when a campus this shop serves would have more than its share. A shop
+    takes one place at a campus, however many of its branches are near."""
     day = rules.today()
 
     def holds(r):
         return rules.is_live(r, day) or (count_drafts and r['status'] == 'draft')
     if not holds(row):
         return
-    others = [rules.campuses_of(r) for r in conn.execute(
+    more = branches.of(conn)
+
+    def served(r):
+        return {campus for place in (r, *(b['live'] for b in more.get(r['id'], []) if b['live']))
+                for campus in rules.campuses_of(place)}
+    others = [served(r) for r in conn.execute(
         "select * from partners where status <> 'ended' and id <> %s", (row['id'],)).fetchall()
         if holds(r)]
-    for campus in rules.campuses_of(row):
-        if sum(campus in served for served in others) >= rules.MOST_PER_CAMPUS:
+    for campus in served(row):
+        if sum(campus in theirs for theirs in others) >= rules.MOST_PER_CAMPUS:
             raise Full
 
 
@@ -122,7 +144,7 @@ def _insert(conn, d: dict, draft: dict, agreed_on: date, address_checked: bool) 
              Jsonb(rules.stored(draft)))).fetchone()
     except UniqueViolation:
         raise Taken
-    _check_room(conn, row, count_drafts=True)
+    check_places(conn, row, count_drafts=True)
     return pid
 
 
@@ -183,7 +205,8 @@ def save_details(pid: str, details: dict) -> None:
         row = set_(conn, pid, **{**details, 'reach': _json(details['reach'])},
                    ssm_key=rules.ssm_key(details['ssm']), **checked,
                    **card_numbers(old, details['contact_phone']))
-        _check_room(conn, row)
+        _keeps_premises(conn, row)
+        check_places(conn, row)
         if state(row) == 'live' and any(row[k] != old[k] for k in ('address', 'lat', 'lon', 'reach')):
             notices.add(conn, pid, 'changed')
         if details['contact_phone'] != old['contact_phone']:
@@ -200,8 +223,15 @@ def move(conn, pid: str, place: str, address: str | None = None, lat: float | No
         values['shop_id'] = None  # its listing on the map is a shop it no longer has
     if address or row['address']:  # only other campuses: no address was checked
         values['address_checked_on'] = rules.today()
-    _check_room(conn, set_(conn, pid, address=address, lat=lat, lon=lon, reach=_json(reach),
-                           rev=row['rev'] + 1, **values))
+    row = set_(conn, pid, address=address, lat=lat, lon=lon, reach=_json(reach),
+               rev=row['rev'] + 1, **values)
+    _keeps_premises(conn, row)
+    check_places(conn, row)
+
+
+def _keeps_premises(conn, row: dict) -> None:
+    if row.get('reach') and branches.of(conn, row['id']):
+        raise branches.HasBranches
 
 
 def card_numbers(row: dict, phone: str) -> dict:
@@ -302,7 +332,7 @@ def publish(pid: str, rev: int) -> None:
         row = set_(conn, pid, status='published', live=Jsonb(row['draft']), ended_on=None,
                    starts_on=row['starts_on'] or day, ends_on=ends,
                    sent_at=None, reject_reason=None)
-        _check_room(conn, row)
+        check_places(conn, row)
         mark_gone(conn, row)
     delete_gone(pid)
 
@@ -335,7 +365,7 @@ def set_term(pid: str, plan: str, amount_rm: int | None, paid_on: date | None,
         one_at_a_time(conn)
         old = get(conn, pid)
         row = set_(conn, pid, plan=plan, amount_rm=amount_rm, paid_on=paid_on, ends_on=ends_on)
-        _check_room(conn, row)
+        check_places(conn, row)
         if state(row) == 'live' and ends_on != old['ends_on']:
             notices.add(conn, pid, 'term', on=str(ends_on), earlier=ends_on < old['ends_on'])
 
@@ -346,7 +376,8 @@ def delete(pid: str) -> None:
         if get(conn, pid)['status'] != 'ended':
             raise NotEnded
         conn.execute('update partner_photos set gone = true where partner_id = %s', (pid,))
-    if not (delete_gone(pid) and certificates.delete_gone(pid)):
+        branches.drop_all(conn, pid)
+    if not (delete_gone(pid) and branches.delete_gone(pid) and certificates.delete_gone(pid)):
         raise photo_store.StoreDown('files not deleted')
     with db.pool().connection() as conn:
         conn.execute("delete from partners where id = %s and status = 'ended'", (pid,))
@@ -380,7 +411,7 @@ def delete_files(table: str, names, pid: str | None) -> bool:
             ids = [r['id'] for r in conn.execute(
                 f'select id from {table} where gone and (%s::text is null or partner_id = %s) '
                 'limit 100', (pid, pid)).fetchall()]
-    except UndefinedTable:  # certificates, before their migration
+    except UndefinedTable:  # certificates and branches, before their migrations
         return True
     if not ids:
         return True
@@ -398,6 +429,21 @@ def delete_files(table: str, names, pid: str | None) -> bool:
 
 def add_photo(pid: str, label: str, data: bytes, check=lambda row: None) -> tuple[str, int]:
     """Clean and store a photo and add it to the end of the draft."""
+    def keep(conn, photo_id):
+        row = get(conn, pid)
+        check(row)
+        draft = row['draft']
+        if len(draft['photos']) >= 5:
+            raise TooMany
+        draft['photos'].append({'id': photo_id, 'label': label})
+        conn.execute('insert into partner_photos (id, partner_id) values (%s, %s)', (photo_id, pid))
+        return set_(conn, pid, draft=Jsonb(draft), rev=row['rev'] + 1)['rev']
+    return store_photo(data, keep)
+
+
+def store_photo(data: bytes, keep) -> tuple:
+    """Clean a photo, store it, and write it down with keep(conn, its id). When
+    that fails, the files go again. Returns the id and what keep returned."""
     full, card = photo_image.clean(data)
     photo_id = secrets.token_hex(16)
     names = keys(photo_id)
@@ -406,15 +452,7 @@ def add_photo(pid: str, label: str, data: bytes, check=lambda row: None) -> tupl
         photo_store.put(names['full'], full)
         photo_store.put(names['card'], card)
         with db.pool().connection() as conn:
-            row = get(conn, pid)
-            check(row)
-            draft = row['draft']
-            if len(draft['photos']) >= 5:
-                raise TooMany
-            draft['photos'].append({'id': photo_id, 'label': label})
-            conn.execute('insert into partner_photos (id, partner_id) values (%s, %s)',
-                         (photo_id, pid))
-            row = set_(conn, pid, draft=Jsonb(draft), rev=row['rev'] + 1)
+            kept = keep(conn, photo_id)
         saved = True
     finally:
         if not saved:
@@ -422,24 +460,26 @@ def add_photo(pid: str, label: str, data: bytes, check=lambda row: None) -> tupl
                 photo_store.delete(list(names.values()))
             except photo_store.StoreDown:
                 log.warning('rakan: unused files left in the bucket: %s', photo_id)
-    return photo_id, row['rev']
+    return photo_id, kept
 
 
-def photo_urls(row: dict) -> dict:
-    """Short-lived links for draft and live photos, for the owner and the shop."""
+def photo_urls(row: dict, places: list[dict]) -> dict:
+    """Short-lived links for draft and live photos, for the owner and the shop.
+    places: the shop's branches."""
     if not photo_store.enabled():
         return {}
-    shown = {p['id'] for v in (row['draft'], row['live']) if v for p in v['photos']}
+    shown = {i for place in (row, *places) for i in branches.photo_ids(place, 'draft', 'live')}
     return {i: {size: photo_store.signed_url(name) for size, name in keys(i).items()}
             for i in shown}
 
 
 def photo_url(pid: str, photo_id: str, size: str) -> str | None:
-    """A short-lived link, only for a photo on a live card."""
+    """A short-lived link, only for a photo that a live card shows."""
     if not photo_store.enabled():
         return None
     card = live_card(pid)
-    if card is None or photo_id not in [p['id'] for p in card['photos']]:
+    if card is None or photo_id not in [p['id'] for place in (card, *card['branches'])
+                                        for p in place['photos']]:
         return None
     return photo_store.signed_url(keys(photo_id)[size])
 
@@ -452,7 +492,12 @@ def live_card(pid: str) -> dict | None:
     day = rules.today()
     with db.pool().connection() as conn:
         row = conn.execute('select * from partners where id = %s', (pid,)).fetchone()
-    return rules.public_card(row, day) if row and rules.is_live(row, day) else None
+        return _card(row, branches.of(conn, pid), day) if row and rules.is_live(row, day) else None
+
+
+def _card(row: dict, places: dict[str, list[dict]], day: date) -> dict:
+    return {**rules.public_card(row, day),
+            'branches': [branches.public(b, row, day) for b in places.get(row['id'], []) if b['live']]}
 
 
 def cards() -> dict:
@@ -460,16 +505,21 @@ def cards() -> dict:
     with db.pool().connection() as conn:
         rows = conn.execute("select * from partners where status = 'published' "
                             'order by id').fetchall()
+        places = branches.of(conn)
     live = [r for r in rows if rules.is_live(r, day)]
     return {'feePaid': any(r['plan'] == 'paid' for r in live),
-            'partners': [rules.public_card(r, day) for r in live]}
+            'partners': [_card(r, places, day) for r in live]}
 
 
 def is_live_tap_id(tap_id: str) -> bool:
-    """True when a live partner's taps are counted under this id."""
+    """True when a live partner's taps, or those of a branch, are counted under this id."""
     with db.pool().connection() as conn:
         rows = conn.execute("select * from partners where status = 'published' "
                             'and coalesce(shop_id, id) = %s', (tap_id,)).fetchall()
+        if not rows and branches.ready(conn):
+            rows = conn.execute("select p.* from partner_branches b join partners p on p.id = b.partner_id "
+                                "where p.status = 'published' and b.live is not null "
+                                'and coalesce(b.shop_id, b.id) = %s', (tap_id,)).fetchall()
     return any(rules.is_live(r, rules.today()) for r in rows)
 
 
@@ -479,42 +529,59 @@ def state(row: dict) -> str:
     return 'live' if rules.is_live(row, rules.today()) else 'stopped'
 
 
-def for_owner() -> list[tuple[dict, dict, dict | None]]:
-    """(partner, taps this and last month, certificate that waits), newest first."""
+def _totals(found: list[dict]) -> dict:
+    """Rows of kind, recent and n as {thisMonth: {kind: n}, lastMonth: ...}."""
+    out = {m: dict.fromkeys(TAP_KINDS, 0) for m in ('thisMonth', 'lastMonth')}
+    for t in found:
+        out['thisMonth' if t['recent'] else 'lastMonth'][t['kind']] += t['n']
+    return out
+
+
+def _with_branches(own: list[dict], places: list[dict], taps_of) -> dict:
+    """The part of a page about taps and branches: taps for all places together,
+    mainTaps, and each branch with its own. taps_of(branch) gives its rows."""
+    day = rules.today()
+    each = [(b, taps_of(b)) for b in places]
+    return {'taps': _totals(own + [t for _, found in each for t in found]), 'mainTaps': _totals(own),
+            'branches': [{**branches.look(b, day), 'taps': _totals(found)} for b, found in each]}
+
+
+def for_owner() -> list[tuple[dict, list[dict], dict, dict | None]]:
+    """(partner, its branches, taps this and last month with a part for each branch,
+    certificate that waits), newest first."""
     this = rules.today().replace(day=1)
     last = rules.add_months(this, -1)
     with db.pool().connection() as conn:
         rows = conn.execute('select * from partners order by created_at desc, id').fetchall()
+        places = branches.of(conn)
         taps = conn.execute(
             'select shop_id, kind, day >= %s as recent, sum(count)::int as n from shop_taps '
             'where day >= %s and shop_id = any(%s) group by 1, 2, 3',
-            (this, last, [_tap_id(r) for r in rows])).fetchall()
+            (this, last, [_tap_id(r) for r in (*rows, *(b for all_ in places.values() for b in all_))]
+             )).fetchall()
         files = certificates.waiting_of(conn, rows)
-    out = []
-    for r in rows:
-        totals = {m: dict.fromkeys(TAP_KINDS, 0) for m in ('thisMonth', 'lastMonth')}
-        for t in taps:
-            if t['shop_id'] == _tap_id(r):
-                totals['thisMonth' if t['recent'] else 'lastMonth'][t['kind']] = t['n']
-        out.append((r, totals, files.get(r['id'])))
-    return out
+
+    def taps_of(place):
+        return [t for t in taps if t['shop_id'] == _tap_id(place)]
+    return [(r, places.get(r['id'], []),
+             _with_branches(taps_of(r), places.get(r['id'], []), taps_of), files.get(r['id']))
+            for r in rows]
 
 
 def shop_taps_of(conn, row: dict) -> dict:
     """One shop's totals, for the shop itself. Only days when the listing was
-    this partner's: it may have belonged to another before or after."""
+    this place's: it may have belonged to another shop before or after."""
     this = rules.today().replace(day=1)
-    rows = conn.execute(
-        'select kind, day >= %(this)s as recent, sum(count)::int as n from shop_taps '
-        'where shop_id = %(shop)s and day >= greatest(%(last)s, '
-        "(%(made)s at time zone 'Asia/Kuala_Lumpur')::date) "
-        'and day <= coalesce(%(ended)s, day) group by 1, 2',
-        {'this': this, 'last': rules.add_months(this, -1), 'shop': _tap_id(row),
-         'made': row['created_at'], 'ended': row['ended_on']}).fetchall()
-    totals = {m: dict.fromkeys(TAP_KINDS, 0) for m in ('thisMonth', 'lastMonth')}
-    for t in rows:
-        totals['thisMonth' if t['recent'] else 'lastMonth'][t['kind']] = t['n']
-    return totals
+
+    def taps_of(place):
+        return conn.execute(
+            'select kind, day >= %(this)s as recent, sum(count)::int as n from shop_taps '
+            'where shop_id = %(shop)s and day >= greatest(%(last)s, '
+            "(%(made)s at time zone 'Asia/Kuala_Lumpur')::date) "
+            'and day <= coalesce(%(ended)s, day) group by 1, 2',
+            {'this': this, 'last': rules.add_months(this, -1), 'shop': _tap_id(place),
+             'made': place['created_at'], 'ended': row['ended_on']}).fetchall()
+    return _with_branches(taps_of(row), branches.of(conn, row['id']).get(row['id'], []), taps_of)
 
 
 def reminders(conn) -> dict:
@@ -530,6 +597,7 @@ def reminders(conn) -> dict:
     priced = [date.fromisoformat(r['live']['pricesOn']) for r in live if r['live']['pricesOn']]
     return {'waiting': waiting, 'requests': asked,
             'changes': sum(r['sent_at'] is not None for r in rows),
+            'branches': len(branches.waiting(conn, day)),
             'certificates': len(files) + sum(certificates.late(r, files.get(r['id']), day)
                                              for r in rows),
             'endingSoon': sum(r['ends_on'] <= day + timedelta(days=14) for r in live),
@@ -571,7 +639,10 @@ def housekeeping() -> None:
                     delete(r['id'])
                 except photo_store.StoreDown:
                     pass  # logged; the row waits for tomorrow
+        with db.pool().connection() as conn:
+            branches.drop_never_sent(conn)
         delete_gone()
+        branches.delete_gone()
         certificates.delete_gone()
         with db.pool().connection() as conn:
             rakan_login.delete_old(conn)

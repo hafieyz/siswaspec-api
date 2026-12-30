@@ -16,6 +16,7 @@ import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
 import db
+import rakan_branches as branches
 import rakan_certificates as certificates
 import rakan_rules as rules
 from admin_overview import MYT, _advisor, _panel
@@ -122,6 +123,15 @@ def _changes(conn) -> list[dict]:
         "where sent_at is not null and status <> 'ended' order by sent_at, id limit 200").fetchall()
 
 
+def _branches(conn, today: date) -> list[dict]:
+    """Branches that wait for the owner. Sent again is new again."""
+    return [_notice(f"branch:{b['id']}:{int(b['sent_at'].timestamp())}",
+                    f"{one_line(r['live']['name'])} hantar "
+                    f"{'perubahan cawangan' if b['live'] else 'cawangan baharu di'} "
+                    f"{one_line(b['draft']['place'])} untuk disemak.", 'today')
+            for r, b in branches.waiting(conn, today)]
+
+
 def _certificates(conn, today: date) -> dict:
     """SSM certificates: the notices, and how many wait to be checked or have expired."""
     rows = conn.execute("select * from partners where status <> 'ended' order by id").fetchall()
@@ -187,6 +197,7 @@ def current() -> dict:
         shops = _panel(conn, 'bot applications', _applications) or []
         asks = _panel(conn, 'bot requests', _requests) or []
         changes = _panel(conn, 'bot changes', _changes) or []
+        places = _panel(conn, 'bot branches', _branches, today) or []
         certs = _panel(conn, 'bot certificates', _certificates, today) or {
             'notices': [], 'waiting': 0, 'late': 0}
         advisor = _panel(conn, 'bot advisor', _advisor, at, today - timedelta(days=6), today)
@@ -210,11 +221,12 @@ def current() -> dict:
         _notice(f"change:{c['id']}:{c['sent']}", f"{one_line(c['name'] or '')} hantar "
                 f"{'perubahan halaman' if c['live'] else 'halaman baharu'} untuk disemak.", 'today')
         for c in changes
-    ] + [_notice(*c) for c in certs['notices']]
+    ] + places + [_notice(*c) for c in certs['notices']]
     waiting = [f'{n} {what}' for n, what in (
         (len(reported), 'post dilaporkan'), (len(hidden), 'post disembunyikan oleh laporan'),
         (len(shops), 'permohonan kedai'), (len(asks), 'permintaan rakan'),
-        (len(changes), 'halaman rakan untuk disemak'), (certs['waiting'], 'sijil SSM untuk disemak'),
+        (len(changes), 'halaman rakan untuk disemak'), (len(places), 'cawangan untuk disemak'),
+        (certs['waiting'], 'sijil SSM untuk disemak'),
         (certs['late'], 'sijil SSM sudah luput')) if n]
     return {'generatedAt': at.strftime('%Y-%m-%dT%H:%M:%SZ'), 'notices': notices,
             'unknown': unknown, 'waiting': ', '.join(waiting) or None}

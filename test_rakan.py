@@ -525,10 +525,10 @@ def test_overview_reminders(client, owner, clock):
     apply(client)
     make(owner)
     get = lambda: owner('/overview').json()['rakan']  # noqa: E731
-    assert get() == {'waiting': 1, 'changes': 0, 'requests': 0, 'certificates': 0,
+    assert get() == {'waiting': 1, 'changes': 0, 'branches': 0, 'requests': 0, 'certificates': 0,
                      'endingSoon': 0, 'priceChecks': 0}
     clock['day'] = date(2027, 4, 1)
-    assert get() == {'waiting': 1, 'changes': 0, 'requests': 0, 'certificates': 0,
+    assert get() == {'waiting': 1, 'changes': 0, 'branches': 0, 'requests': 0, 'certificates': 0,
                      'endingSoon': 1, 'priceChecks': 1}
 
 

@@ -44,6 +44,7 @@ import photo_store
 import photos
 import rakan_api
 import rakan_applications
+import rakan_branches
 import rakan_partners
 import rakan_rules
 import rakan_shop
@@ -695,6 +696,12 @@ async def upload_partner_photo(request: Request, partner_id: str, label: rakan_r
 async def upload_own_photo(request: Request, row: rakan_api.Shop, label: rakan_rules.PhotoLabel):
     rakan_shop.check_open(row)  # before the photo is read
     return await keep_card_photo(request, rakan_shop.add_photo, row['id'], label)
+
+
+@app.post('/rakan-api/branch-photos', status_code=201, dependencies=rakan_api.PHOTO)
+async def upload_branch_photo(request: Request, row: rakan_api.Shop):
+    rakan_shop.check_open(row)  # before the photo is read
+    return {'id': await clean_upload(request, rakan_branches.add_photo, row['id'])}
 
 
 @app.post('/rakan-api/certificate', status_code=201, dependencies=rakan_api.CERTIFICATE)

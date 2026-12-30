@@ -30,6 +30,9 @@ SERVICES = ('windows', 'ssd', 'ram', 'battery', 'screen', 'keyboard', 'cleaning'
 ServiceKey = Literal[SERVICES]
 PhotoLabel = Literal['front', 'counter', 'service', 'laptops', 'parts', 'other']
 SHOP_ID = r'^[a-z0-9][a-z0-9-]{1,59}$'
+# As in the site's shop-info.js.
+STATES = ('Johor', 'Kedah', 'Kelantan', 'Kuala Lumpur', 'Labuan', 'Melaka', 'Negeri Sembilan', 'Pahang',
+          'Perak', 'Perlis', 'Pulau Pinang', 'Putrajaya', 'Sabah', 'Sarawak', 'Selangor', 'Terengganu')
 
 # A copy of the site's data/campuses.json. Update both together.
 CAMPUSES = json.loads((Path(__file__).parent / 'campuses.json').read_text())['campuses']
@@ -281,6 +284,23 @@ class Content(ShopPart):
     pricesOn: Optional[Annotated[date, AfterValidator(not_future)]] = None
 
 
+class Branch(Strict):
+    """One more place of a shop. The rest of its card is the main branch's."""
+    place: text(80)
+    address: text(300)
+    lat: Lat
+    lon: Lon
+    hours: Hours
+    phone: Optional[Mobile] = None
+    whatsapp: Optional[Mobile] = None  # None: the main branch's
+    photos: list[Photo] = Field([], max_length=3)  # the first shows the shop front
+
+    @model_validator(mode='after')
+    def no_repeats(self):
+        once_each([p.id for p in self.photos])
+        return self
+
+
 def missing(c: Content) -> list[str]:
     """What a card still needs before it can be published. The offer, phone and
     photos are optional, and so are the links: the card simply leaves them out."""
@@ -310,6 +330,14 @@ def km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     h = (math.sin((b - a) / 2) ** 2
          + math.cos(a) * math.cos(b) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
     return 12742 * math.asin(math.sqrt(h))
+
+
+def area(place: str) -> str:
+    """"Kajang, Selangor" without its state, as the site shows it."""
+    parts = [p.strip() for p in place.split(',') if p.strip()]
+    if len(parts) > 1 and parts[-1].casefold() in [s.casefold() for s in STATES]:
+        parts.pop()
+    return ', '.join(parts)
 
 
 def campuses_near(lat: float, lon: float) -> list[dict]:
