@@ -83,25 +83,33 @@ def prices_still_right(pid: str) -> None:
         _both(conn, row, pricesOn=rules.today().isoformat())
 
 
-def close_today(pid: str) -> None:
-    with db.pool().connection() as conn:
-        _open(conn, pid)
-        partners.set_(conn, pid, closed_day=rules.today())
+def shut_today(row: dict) -> dict:
+    return {'closed_day': rules.today()}
 
 
-def close_between(pid: str, first: date | None, last: date | None) -> None:
-    with db.pool().connection() as conn:
-        _open(conn, pid)
-        partners.set_(conn, pid, closed_from=first, closed_to=last)
-
-
-def reopen(pid: str) -> None:
+def open_again(row: dict) -> dict:
     """"Buka semula": today's sign, and a closing that has already begun."""
+    begun = row['closed_from'] and row['closed_from'] <= rules.today()
+    return {'closed_day': None, **({'closed_from': None, 'closed_to': None} if begun else {})}
+
+
+def shut_between(first: date | None, last: date | None):
+    return lambda row: {'closed_from': first, 'closed_to': last}
+
+
+def close(pid: str, change) -> None:
+    """change: one of the three above. They serve a branch too (rakan_branches)."""
     with db.pool().connection() as conn:
-        row = _open(conn, pid)
-        begun = row['closed_from'] and row['closed_from'] <= rules.today()
-        partners.set_(conn, pid, closed_day=None,
-                      **({'closed_from': None, 'closed_to': None} if begun else {}))
+        partners.set_(conn, pid, **change(_open(conn, pid)))
+
+
+def closings(row: dict, day: date) -> dict:
+    """A closing that is over is no longer shown."""
+    ahead = bool(row['closed_to'] and row['closed_to'] >= day)
+    return {'closedToday': row['closed_day'] == day,
+            'closedFrom': row['closed_from'] if ahead else None,
+            'closedTo': row['closed_to'] if ahead else None,
+            'closedUntil': rules.closed_until(row, day)}
 
 
 # ---------------------------------------------------------- after the check ---
@@ -192,14 +200,11 @@ def page(row: dict) -> dict:
         'askPrices': bool(live and on and not prices_waiting(row) and
                           day >= rules.add_months(date.fromisoformat(on),
                                                   rules.PRICES_CHECK_MONTHS)),
-        'closedToday': row['closed_day'] == day,
-        'closedFrom': row['closed_from'] if row['closed_to'] and row['closed_to'] >= day else None,
-        'closedTo': row['closed_to'] if row['closed_to'] and row['closed_to'] >= day else None,
-        'closedUntil': rules.closed_until(row, day),
+        **closings(row, day),
         'address': row['address'], 'lat': row['lat'], 'lon': row['lon'],
         'reach': row.get('reach'), 'loginPhone': row['contact_phone'],
         'plan': row['plan'], 'endsOn': row['ends_on'], 'endedOn': row['ended_on'],
-        'requests': asked, 'taps': taps,
+        'requests': asked, **taps,
     }
 
 

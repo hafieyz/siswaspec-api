@@ -40,7 +40,8 @@ def add(a: rules.ApplicationIn) -> None:
 
 def for_owner() -> list[dict]:
     """Waiting first, oldest first. repeat: the phone or SSM number is also in
-    another application or belongs to a partner."""
+    another application or belongs to a partner. branch_of: the shop with the same
+    SSM number, when both have premises, so this may be one of its branches."""
     with db.pool().connection() as conn:
         return conn.execute("""
             select a.*, exists (
@@ -49,7 +50,12 @@ def for_owner() -> list[dict]:
             ) or exists (
                 select 1 from partners p
                 where p.contact_phone = a.contact_phone or p.ssm_key = a.ssm_key
-            ) as repeat
+            ) as repeat, (
+                select coalesce(p.live->>'name', p.draft->>'name') from partners p
+                where p.ssm_key = a.ssm_key and p.status <> 'ended'
+                and to_jsonb(p)->>'reach' is null  -- also before that column exists
+                and to_jsonb(a)->>'reach' is null order by p.created_at limit 1
+            ) as branch_of
             from partner_applications a order by a.created_at, a.id""").fetchall()
 
 

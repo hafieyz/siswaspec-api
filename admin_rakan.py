@@ -13,12 +13,14 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, model_va
 import admin_store
 import photo_store
 import rakan_applications as applications
+import rakan_branches as branches
 import rakan_certificates as certificates
 import rakan_login as login
 import rakan_notices as notices
 import rakan_partners as partners
 import rakan_requests as requests
 import rakan_rules as rules
+import rakan_shop as shop
 from admin import ip_hash, iso_dt, require_admin, require_configured, require_write
 
 LONGEST_TERM = timedelta(days=750)  # a slip of the finger, not a real date
@@ -45,6 +47,16 @@ def rakan_errors():
         raise HTTPException(status_code=409, detail='already open')
     except partners.WrongPlace:
         raise HTTPException(status_code=422, detail='wrong kind of place')
+    except branches.Gone:
+        raise HTTPException(status_code=404, detail='not found')
+    except branches.TooMany:
+        raise HTTPException(status_code=409, detail='too many branches')
+    except branches.SameArea:
+        raise HTTPException(status_code=409, detail='same area')
+    except branches.HasBranches:
+        raise HTTPException(status_code=409, detail='has branches')
+    except (shop.NotLive, shop.Ended):
+        raise HTTPException(status_code=409, detail='not live')
     except partners.DatePassed:
         raise HTTPException(status_code=409, detail='end date passed')
     except partners.NotEnded:
@@ -85,7 +97,7 @@ def note(request: Request, action: str, kind: str, item: str, detail: str = '') 
 # ------------------------------------------------------------- applications ---
 class StatusIn(BaseModel):
     status: Literal['new', 'info', 'waitlist', 'rejected']
-    reason: Optional[Literal['area', 'ssm', 'address', 'details']] = None
+    reason: Optional[Literal['area', 'ssm', 'address', 'details', 'branch']] = None
 
     @model_validator(mode='after')
     def reason_only_when_rejected(self):
@@ -125,7 +137,7 @@ def application_out(a: dict) -> dict:
             'reach': a.get('reach'),  # instead of an address
             'contactName': a['contact_name'], 'contactPhone': a['contact_phone'], 'ssm': a['ssm'],
             'services': a['services'], 'status': a['status'], 'reason': a['reason'],
-            'repeat': a['repeat'], 'createdAt': iso_dt(a['created_at'])}
+            'repeat': a['repeat'], 'branchOf': a['branch_of'], 'createdAt': iso_dt(a['created_at'])}
 
 
 @router.get('/applications', dependencies=READ)
@@ -251,7 +263,7 @@ def certificate_out(r: dict, waiting: dict | None) -> dict | None:
         'sentAt': iso_dt(waiting['created_at']) if waiting else None}
 
 
-def partner_out(r: dict, taps: dict, waiting: dict | None) -> dict:
+def partner_out(r: dict, places: list[dict], taps: dict, waiting: dict | None) -> dict:
     return {
         'id': r['id'], 'shopId': r['shop_id'], 'state': partners.state(r), 'rev': r['rev'],
         'contactName': r['contact_name'], 'contactPhone': r['contact_phone'], 'ssm': r['ssm'],
@@ -263,7 +275,9 @@ def partner_out(r: dict, taps: dict, waiting: dict | None) -> dict:
         'startsOn': r['starts_on'], 'endsOn': r['ends_on'], 'endedOn': r['ended_on'],
         'draft': r['draft'], 'live': r['live'], 'changed': r['draft'] != r['live'],
         'missing': partners.missing_for(r), 'certificate': certificate_out(r, waiting),
-        'photoUrls': partners.photo_urls(r), 'taps': taps,
+        'photoUrls': partners.photo_urls(r, places), 'taps': taps['taps'], 'mainTaps': taps['mainTaps'],
+        'branches': [{**b, 'sentAt': iso_dt(b['sentAt']) if b['sentAt'] else None, 'shopId': row['shop_id']}
+                     for b, row in zip(taps['branches'], places)],
         # Part B. .get(): the columns may not exist until its migration has run.
         'hasPassword': bool(r.get('password_hash')), 'rejectReason': r.get('reject_reason'),
         'sentAt': iso_dt(r['sent_at']) if r.get('sent_at') else None,
@@ -273,7 +287,7 @@ def partner_out(r: dict, taps: dict, waiting: dict | None) -> dict:
 
 @router.get('/partners', dependencies=READ)
 def list_partners():
-    return [partner_out(r, taps, waiting) for r, taps, waiting in partners.for_owner()]
+    return [partner_out(*found) for found in partners.for_owner()]
 
 
 @router.post('/partners', status_code=201, dependencies=WRITE)
@@ -331,6 +345,66 @@ def delete_partner(request: Request, pid: str):
     partners.delete(pid)
     note(request, 'partner-delete', 'partner', pid)
     return {'status': 'deleted'}
+
+
+# ----------------------------------------------------------------- branches ---
+Listed = Annotated[str, Field(pattern=rules.SHOP_ID)]
+
+
+class BranchIn(BaseModel):
+    branch: rules.Branch
+    shopId: Optional[Listed]  # always said, like expiresOn above
+
+
+class SaveBranchIn(BranchIn):
+    rev: int
+
+
+class ApproveBranchIn(rules.Pin):
+    """A position only where the owner moved the pin."""
+    rev: int
+    checked: Literal[True]
+    shopId: Optional[Listed]
+
+
+class RejectBranchIn(BaseModel):
+    rev: int
+    reason: rules.text(300)
+
+
+@router.post('/partners/{pid}/branches', status_code=201, dependencies=WRITE)
+def add_branch(request: Request, pid: str, body: BranchIn):
+    bid = branches.add_by_owner(pid, body.branch.model_dump(), body.shopId)
+    note(request, 'branch-add', 'partner', pid, bid)
+    return {'id': bid}
+
+
+@router.post('/partners/{pid}/branches/{bid}/save', dependencies=WRITE)
+def save_branch(request: Request, pid: str, bid: str, body: SaveBranchIn):
+    branches.save_by_owner(pid, bid, body.rev, body.branch.model_dump(), body.shopId)
+    note(request, 'branch-save', 'partner', pid, bid)
+    return {'status': 'saved'}
+
+
+@router.post('/partners/{pid}/branches/{bid}/approve', dependencies=WRITE)
+def approve_branch(request: Request, pid: str, bid: str, body: ApproveBranchIn):
+    branches.approve(pid, bid, body.rev, body.lat, body.lon, body.shopId)
+    note(request, 'branch-approve', 'partner', pid, bid)
+    return {'status': 'live'}
+
+
+@router.post('/partners/{pid}/branches/{bid}/reject', dependencies=WRITE)
+def reject_branch(request: Request, pid: str, bid: str, body: RejectBranchIn):
+    branches.reject(pid, bid, body.rev, body.reason)
+    note(request, 'branch-reject', 'partner', pid, bid)
+    return {'status': 'rejected'}
+
+
+@router.post('/partners/{pid}/branches/{bid}/remove', dependencies=WRITE)
+def remove_branch(request: Request, pid: str, bid: str):
+    branches.remove(pid, bid, by_owner=True)
+    note(request, 'branch-remove', 'partner', pid, bid)
+    return {'status': 'removed'}
 
 
 # -------------------------------------------------------- SSM certificate ---

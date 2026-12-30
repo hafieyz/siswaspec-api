@@ -215,11 +215,15 @@ POSTS = {'/hours': {'hours': 'Mo-Su 09:00-18:00'}, '/phone': {'phone': None},
          '/closed-today': {'closed': True}, '/closing': {'first': None, 'last': None},
          '/prices-right': {}, '/draft': {'rev': 1, 'changes': {}, 'send': False},
          '/discard': {'rev': 1}, '/requests': {'kind': 'continue'}, '/notices/seen': {'ids': [1]}}
+A_BRANCH = {'place': 'Kajang', 'address': 'A', 'lat': 2.99, 'lon': 101.79, 'hours': 'Mo-Su 09:00-18:00'}
+POSTS |= {'/branches': {'branch': A_BRANCH, 'same': True}, '/branches/{bid}': {'rev': 1, 'branch': A_BRANCH},
+          '/branches/{bid}/discard': {'rev': 1}, '/branches/{bid}/closed-today': {'closed': True},
+          '/branches/{bid}/closing': {'first': None, 'last': None}, '/branches/{bid}/remove': {}}
 
 
 def test_every_route_needs_a_login_and_the_site(owner):
     b = join(owner, make(owner))
-    # A new route must be added to POSTS, or here with a reason. /photos is in main.py.
+    # A new route must be added to POSTS, or here with a reason. The uploads are in main.py.
     assert {r.path.removeprefix('/rakan-api') for r in rakan_api.router.routes} == {
         *POSTS, '/me', '/notices', '/login', '/logout', '/link', '/password', '/forgot'}
     for path, body in POSTS.items():
@@ -229,6 +233,8 @@ def test_every_route_needs_a_login_and_the_site(owner):
             assert b.post(path, body, headers=bad).status_code == 403, path
     assert Browser().post('/photos?label=front', content=jpeg(400, 300)).status_code == 401
     assert b.post('/photos?label=front', headers={}, content=b'x').status_code == 403
+    assert Browser().post('/branch-photos', content=jpeg(400, 300)).status_code == 401
+    assert b.post('/branch-photos', headers={}, content=b'x').status_code == 403
     for path in ('/login', '/link', '/password', '/forgot'):
         assert b.post(path, {}, headers={}).status_code == 403, path
     assert b.me().headers['cache-control'] == 'no-store'
@@ -937,9 +943,9 @@ def test_before_the_migration(owner, client):
         run(sql)
         run(sql)  # twice is safe
         # It put back its own list of log actions; the newest list goes last.
-        for later in ('2026-12-26_shop_pin', '2026-12-28_bot_key', '2026-12-28_rakan_no_shop',
-                      '2026-12-28_ssm_certificate', '2026-12-29_shop_bell'):
-            run(Path(f'migrations/{later}.sql').read_text())
+        for later in sorted(Path('migrations').glob('2026-12-*.sql')):
+            if later.name > '2026-12-26_rakan_login.sql':
+                run(later.read_text())
     assert owner('/requests').json() == []
 
 

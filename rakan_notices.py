@@ -53,6 +53,13 @@ def add(conn, pid: str, kind: str, ref: str | None = None, **facts) -> None:
                  'on conflict (partner_id, ref) do nothing', (pid, kind, ref, Jsonb(facts)))
 
 
+def forget_branch(conn, pid: str, bid: str) -> None:
+    """What the shop has not read yet about one of its branches."""
+    if _ready(conn):
+        conn.execute("delete from partner_notices where partner_id = %s and seen_at is null "
+                     "and facts->>'branch' = %s", (pid, bid))
+
+
 def take_back(conn, pid: str, ref: str) -> None:
     """The owner's undo, also of a notice that was read."""
     if _ready(conn):
