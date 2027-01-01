@@ -2,12 +2,11 @@
 Run through dev/test-local.sh, never against production. The bucket is fake."""
 import threading
 from datetime import date, timedelta
-from pathlib import Path
 
 import pytest
 
 import test_admin  # noqa: F401  sets the env defaults before main is imported
-from test_admin import H, clean, client, close_pool, env, password_hash  # noqa: F401
+from test_admin import H, clean, client, close_pool, env, migrate_from, password_hash  # noqa: F401
 from test_photos import bucket_env, jpeg, run, store  # noqa: F401
 from test_rakan import (CHECKS, CONTENT, DETAILS, UPTM, apply, cards, clock, fresh, make,  # noqa: F401
                         one, owner, waiting)
@@ -672,5 +671,4 @@ def test_without_the_migration_the_rest_still_works(shop, owner, client):  # noq
 
 
 def test_the_migration_runs_twice():
-    run(Path(SQL).read_text())
-    run(Path(SQL).read_text())
+    migrate_from(SQL)

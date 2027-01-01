@@ -36,6 +36,7 @@ from starlette.requests import ClientDisconnect
 
 import admin
 import admin_rakan
+import aid_api
 import bot_notices
 import db
 import partner_badge
@@ -104,6 +105,7 @@ app.add_middleware(
 app.include_router(admin.router)
 app.include_router(admin_rakan.router)
 app.include_router(rakan_api.router)
+app.include_router(aid_api.router)
 
 
 @app.middleware('http')

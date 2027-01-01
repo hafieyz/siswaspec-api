@@ -2,13 +2,12 @@
 Run through dev/test-local.sh, never against production. The bucket is fake."""
 import io
 from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
 
 import pytest
 from PIL import Image
 
 import test_admin  # noqa: F401  sets the env defaults before main is imported
-from test_admin import H, clean, client, close_pool, env, password_hash  # noqa: F401
+from test_admin import H, clean, client, close_pool, env, migrate_from, password_hash  # noqa: F401
 from test_photos import bucket_env, jpeg, run, store  # noqa: F401
 from test_rakan import (CHECKS, CONTENT, DETAILS, apply, approve, cards, clock, fresh, make,  # noqa: F401
                         one, owner, waiting)
@@ -554,9 +553,7 @@ def test_nothing_changes_before_the_migration(owner, client, store):  # noqa: F8
         assert act(owner, pid, 'ask').status_code == 503
         assert owner(f'/partners/{pid}/certificate').status_code == 503
     finally:
-        # Twice is safe. The later ones follow, or the log keeps this one's shorter list.
-        for sql in [p for p in sorted(Path('migrations').glob('*.sql')) if str(p) >= SQL] * 2:
-            run(sql.read_text())
+        migrate_from(SQL)
     assert b.page()['certificate']['state'] == 'none' and len(cards(client)) == 1
 
 

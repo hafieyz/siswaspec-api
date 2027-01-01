@@ -2,20 +2,20 @@
 
 Design: docs/superpowers/specs/2026-12-25-openbot-notices-design.md.
   * The key opens GET /bot-api/notices and nothing else, and that route only
-    reads. One key at a time; only its SHA-256 is stored.
+    reads. Laptop aid has a key of its own (laptop_aid.py).
   * The reply says what is true now. bot/notices.py, which runs at the owner's
     side, decides what is new and when to say it.
   * Never in a reply: a person's name, a phone number, the text of a post. A
     shop's name and area are written by strangers and read by an AI, so they
     are cut down to one plain line.
 """
-import hashlib
 import re
-import secrets
 import unicodedata
 from datetime import date, datetime, timedelta, timezone
 
+import bot_key
 import db
+import laptop_aid
 import rakan_branches as branches
 import rakan_certificates as certificates
 import rakan_rules as rules
@@ -35,40 +35,8 @@ def now() -> datetime:  # tests replace this
     return datetime.now(timezone.utc)
 
 
-# ------------------------------------------------------------------- key -----
-def _hash(key: str) -> str:
-    return hashlib.sha256(key.encode('utf-8', 'surrogatepass')).hexdigest()
-
-
-def create_key() -> str:
-    """A new key, in place of any older one. This is the only time it is seen."""
-    key = 'ssb_' + secrets.token_urlsafe(32)
-    with db.pool().connection() as conn:
-        conn.execute(
-            'insert into admin_bot_key (id, key_hash) values (1, %s) on conflict (id) do update '
-            'set key_hash = excluded.key_hash, created_at = now(), last_used_at = null',
-            (_hash(key),))
-    return key
-
-
-def revoke_key() -> bool:
-    with db.pool().connection() as conn:
-        return conn.execute('delete from admin_bot_key').rowcount == 1
-
-
-def key_state() -> dict | None:
-    with db.pool().connection() as conn:
-        return conn.execute('select created_at, last_used_at from admin_bot_key').fetchone()
-
-
-def use_key(authorization: str | None) -> bool:
-    """True for the current key, and remembers when it was used."""
-    scheme, _, key = (authorization or '').partition(' ')
-    with db.pool().connection() as conn:
-        # Looked up by hash, so the time taken says nothing about the key.
-        return conn.execute(
-            'update admin_bot_key set last_used_at = now() where key_hash = %s returning 1',
-            (_hash(key) if scheme.lower() == 'bearer' else '',)).fetchone() is not None
+KEY = bot_key.BotKey('admin_bot_key', 'ssb_')
+create_key, revoke_key, key_state, use_key = KEY.create, KEY.revoke, KEY.state, KEY.use
 
 
 # --------------------------------------------------------------- notices -----
@@ -147,10 +115,42 @@ def _certificates(conn, today: date) -> dict:
     return {'notices': out, 'waiting': len(files), 'late': late}
 
 
+def _where(place: str, uni: str) -> str:
+    return {'all': 'di seluruh Malaysia', 'uni': f'di {one_line(uni)}'}.get(place, f'di {place}')
+
+
+def _aid(conn, today: date) -> dict:
+    """Laptop aid: what waits for the owner, and what students can't rely on now."""
+    found = laptop_aid.to_tell(conn, today)
+    out = [_notice(f"aid:{p['id']}:{int(p['sent_at'].timestamp() * 1000)}",
+                   f"{'Perubahan bantuan laptop' if p['aid_id'] else 'Bantuan laptop baharu'} "
+                   f"{_where(p['place'], p['uni'])} menunggu semakan.", 'today') for p in found['waiting']]
+    for a in found['reported']:
+        out.append(_notice(f"aid-report:{a['id']}:{int(a['reported_at'].timestamp())}",
+                           f"Bantuan laptop {_where(a['place'], a['uni'])} dilaporkan: maklumat salah.",
+                           'today'))
+    for a in found['broken']:
+        out.append(_notice(f"aid-link:{a['id']}:{int(a['link_bad_at'].timestamp())}",
+                           f"Laman rasmi bantuan laptop {_where(a['place'], a['uni'])} tidak dapat "
+                           'dibuka. Butang pada kadnya sudah dimatikan.', 'today'))
+    if found['old']:
+        a, n = found['old'][0], len(found['old'])
+        text = (f'{n} bantuan laptop yang dibuka tidak disemak lebih {laptop_aid.rules.CHECK_DAYS} hari. '
+                'Mungkin OpenBot berhenti menyemak.' if n > 1 else
+                f"Bantuan laptop {_where(a['place'], a['uni'])} tidak disemak sejak "
+                f"{_long(a['checked_on'])}.")
+        out.append(_notice(f"aid-old:{a['checked_on']}", text, 'aid'))
+    return {'notices': out, **{k: len(found[k]) for k in ('waiting', 'reported', 'broken')}}
+
+
+def _long(d: date) -> str:
+    return f'{d.day} {MONTHS[d.month - 1]} {d.year}'
+
+
 def _last_check(r: dict, name: str, today: date) -> list[tuple[str, str]]:
     """What the last check of a live shop's certificate says today."""
     pid, expires, now = r['id'], r['cert_expires_on'], certificates.due(r, today)
-    on = expires and f'{expires.day} {MONTHS[expires.month - 1]} {expires.year}'
+    on = expires and _long(expires)
     if now == 'soon':
         return [(f'cert-soon:{pid}:{expires}', f'Sijil SSM {name} luput pada {on}.')]
     if now == 'asked' and not expires and not r['cert_asked_on']:
@@ -200,6 +200,8 @@ def current() -> dict:
         places = _panel(conn, 'bot branches', _branches, today) or []
         certs = _panel(conn, 'bot certificates', _certificates, today) or {
             'notices': [], 'waiting': 0, 'late': 0}
+        aid = _panel(conn, 'bot aid', _aid, today) or {
+            'notices': [], 'waiting': 0, 'reported': 0, 'broken': 0}
         advisor = _panel(conn, 'bot advisor', _advisor, at, today - timedelta(days=6), today)
     reported = [p for p in posts if p['status'] == 'approved']
     hidden = [p for p in posts if p['status'] == 'pending']
@@ -221,12 +223,14 @@ def current() -> dict:
         _notice(f"change:{c['id']}:{c['sent']}", f"{one_line(c['name'] or '')} hantar "
                 f"{'perubahan halaman' if c['live'] else 'halaman baharu'} untuk disemak.", 'today')
         for c in changes
-    ] + places + [_notice(*c) for c in certs['notices']]
+    ] + places + [_notice(*c) for c in certs['notices']] + aid['notices']
     waiting = [f'{n} {what}' for n, what in (
         (len(reported), 'post dilaporkan'), (len(hidden), 'post disembunyikan oleh laporan'),
         (len(shops), 'permohonan kedai'), (len(asks), 'permintaan rakan'),
         (len(changes), 'halaman rakan untuk disemak'), (len(places), 'cawangan untuk disemak'),
         (certs['waiting'], 'sijil SSM untuk disemak'),
-        (certs['late'], 'sijil SSM sudah luput')) if n]
+        (certs['late'], 'sijil SSM sudah luput'), (aid['waiting'], 'bantuan laptop untuk disemak'),
+        (aid['reported'], 'bantuan laptop dilaporkan'),
+        (aid['broken'], 'pautan bantuan rosak')) if n]
     return {'generatedAt': at.strftime('%Y-%m-%dT%H:%M:%SZ'), 'notices': notices,
             'unknown': unknown, 'waiting': ', '.join(waiting) or None}

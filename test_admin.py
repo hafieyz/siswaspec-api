@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import threading
+from pathlib import Path
 
 # Same defaults as test_api.py, set BEFORE main or db is imported (the rate
 # limit decorators read the env at import time).
@@ -30,6 +31,14 @@ import main  # noqa: E402
 from admin_auth import hash_password, recovery_hash, totp  # noqa: E402
 
 T = 1_800_000_000.0
+
+
+def migrate_from(sql):
+    """Run a migration again, twice, and then the later ones: each has its own list
+    of log actions, and the newest must be the one that stays."""
+    with db.pool().connection() as conn:
+        for path in [sql, *sorted(p for p in map(str, Path('migrations').glob('*.sql')) if p >= str(sql))]:
+            conn.execute(Path(path).read_text())
 
 
 @pytest.fixture(scope='session', autouse=True)
