@@ -45,28 +45,34 @@ def _give_back(key: str) -> None:
             _seen.pop(key, None)
 
 
-def record(shop_id: str, kind: str, ip: str) -> bool:
-    """Count one tap. False when it was left out by a cap."""
-    day = _today()
-    key = hashlib.sha256(f'{day}|{ip}|{shop_id}|{kind}'.encode()).hexdigest()[:24]
+def up_to_cap(what: str, ip: str, count) -> bool:
+    """Run count() unless this address did so PER_ADDRESS times for `what`, which
+    names the day too. One that counted nothing does not use up a turn."""
+    key = hashlib.sha256(f'{what}|{ip}'.encode()).hexdigest()[:24]
     if not _take(key):
         return False
     counted = False
     try:
-        with db.pool().connection() as conn:
-            counted = conn.execute(
-                'update shop_taps set count = count + 1 '
-                'where day = %s and shop_id = %s and kind = %s',
-                (day, shop_id, kind)).rowcount == 1
-            if not counted:
-                counted = conn.execute(
-                    'insert into shop_taps (day, shop_id, kind, count) '
-                    'select %(day)s, %(shop)s, %(kind)s, 1 '
-                    'where (select count(*) from shop_taps where day = %(day)s) < %(most)s '
-                    'on conflict (day, shop_id, kind) do update set count = shop_taps.count + 1',
-                    {'day': day, 'shop': shop_id, 'kind': kind,
-                     'most': MAX_ROWS_A_DAY}).rowcount == 1
+        counted = count()
     finally:
         if not counted:
             _give_back(key)
     return counted
+
+
+def record(shop_id: str, kind: str, ip: str) -> bool:
+    """Count one tap. False when it was left out by a cap."""
+    day = _today()
+
+    def count() -> bool:
+        with db.pool().connection() as conn:
+            return conn.execute(
+                'update shop_taps set count = count + 1 '
+                'where day = %s and shop_id = %s and kind = %s',
+                (day, shop_id, kind)).rowcount == 1 or conn.execute(
+                'insert into shop_taps (day, shop_id, kind, count) '
+                'select %(day)s, %(shop)s, %(kind)s, 1 '
+                'where (select count(*) from shop_taps where day = %(day)s) < %(most)s '
+                'on conflict (day, shop_id, kind) do update set count = shop_taps.count + 1',
+                {'day': day, 'shop': shop_id, 'kind': kind, 'most': MAX_ROWS_A_DAY}).rowcount == 1
+    return up_to_cap(f'{day}|{shop_id}|{kind}', ip, count)

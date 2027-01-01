@@ -2,12 +2,11 @@
 Run through dev/test-local.sh, never against production."""
 import secrets
 from datetime import date, timedelta
-from pathlib import Path
 
 import pytest
 
 import test_admin  # noqa: F401  sets the env defaults before main is imported
-from test_admin import H, clean, client, close_pool, env, password_hash  # noqa: F401
+from test_admin import H, clean, client, close_pool, env, migrate_from, password_hash  # noqa: F401
 from test_certificates import SEEN, act, live, new, publish, refuse, send, shop, verify  # noqa: F401
 from test_photos import bucket_env, jpeg, run, store  # noqa: F401
 from test_rakan import CONTENT, DETAILS, NO_DATE, UPTM, cards, clock, fresh, make, one, owner  # noqa: F401
@@ -518,9 +517,7 @@ def test_nothing_breaks_before_the_migration(quiet, owner, client):  # noqa: F81
         assert quiet.http.get('/rakan-api/notices').status_code == 503
         assert write(owner).status_code == 503 and owner('/messages').status_code == 503
     finally:
-        sql = Path(SQL).read_text()
-        run(sql)
-        run(sql)  # twice is safe
+        migrate_from(SQL)
     assert told(quiet) == []
     owner(f'/partners/{quiet.pid}/hide', {})
     assert told(quiet) == [{'kind': 'hidden'}]

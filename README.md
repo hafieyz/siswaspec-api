@@ -40,6 +40,10 @@ check working unchanged.
 | GET | `/api/partners/{id}/photo/{photo}?size=card\|full` | none; photos on a live card only |
 | POST | `/api/qa/answers/{id}/report` | none, rate-limited |
 | GET | `/bot-api/notices` | the key of the owner's assistant, rate-limited; reads only |
+| GET | `/api/aid` | none; laptop aid the owner approved |
+| POST | `/api/aid/{id}/tap/{kind}` | none, rate-limited; `page` or `whatsapp`, one total for each aid and day |
+| POST | `/api/aid/{id}/report` | none, rate-limited ("Maklumat salah?"); one for each visitor, hides nothing by itself |
+| GET, POST | `/bot-api/aid*` | the assistant's second key, rate-limited; reads the list, sends proposals, reports daily checks |
 
 ## Security posture
 
@@ -99,6 +103,9 @@ a change to the hot read path.
 | `SISWASPEC_RAKAN_WRITE_LIMIT` | changes a partner shop makes, per visitor, default `60/minute` |
 | `SISWASPEC_RAKAN_PHOTO_LIMIT` | partner shop photos per visitor, default `10/minute;60/day` |
 | `SISWASPEC_RAKAN_CERTIFICATE_LIMIT` | SSM certificates a partner shop sends, per visitor, default `5/minute;20/day` |
+| `SISWASPEC_TAP_LIMIT` | taps per visitor, shops and laptop aid each, default `30/minute` |
+| `SISWASPEC_AID_REPORT_LIMIT` | "Maklumat salah?" per visitor, default `10/minute` |
+| `SISWASPEC_AID_BOT_LIMIT` | the assistant's laptop aid routes, default `60/minute` |
 | `SISWASPEC_GLOBAL_APPLY_LIMIT` | partner applications, all visitors together, default `20/minute` |
 
 `docs_url`, `redoc_url` and `openapi_url` are disabled — no schema surface for
@@ -140,6 +147,7 @@ Each file is idempotent and runs in a single transaction.
 | `2026-12-29_shop_bell.sql` | Adds the bell on a partner shop's page: its notices, the owner's messages, and two admin log actions. Until it has run, no notice is saved and everything else works; the bell's and the messages' routes answer 503 |
 | `2026-12-30_shop_links.sql` | Lets `shop_taps` count two more buttons on a partner's card: its website and its social media. Until it has run, those two taps answer 503 and everything else works |
 | `2026-12-31_shop_branches.sql` | Adds the branches of partner shops and their photos, one more reason to reject an application, and five admin log actions. Until it has run, no shop has branches and their routes answer 503; everything else works |
+| `2027-01-01_laptop_aid.sql` | Adds laptop aid for students: the list, OpenBot's proposals, reports, taps, its second key, and ten admin log actions. Until it has run, the laptop aid routes answer 503 and everything else works |
 
 ## Reported posts
 
@@ -233,11 +241,28 @@ phone number or the text of a post.
 
 - The owner makes the key in the admin (Numbers, "OpenBot"). It is shown once; the
   database keeps only its SHA-256. A new key replaces the old one.
-- `bot_notices.py` holds the key and the notices. `bot/notices.py` runs at the
+- `bot_key.py` holds the key, `bot_notices.py` the notices. `bot/notices.py` runs at the
   owner's side every 15 minutes, decides what is new and prints the messages.
   `bot/README.md` has the text to give to OpenBot.
 - Run `2026-12-28_bot_key.sql` first; until then these routes answer 503.
 - Design: `docs/superpowers/specs/2026-12-25-openbot-notices-design.md`.
+
+### Laptop aid (Bantuan Laptop)
+
+Aid for students that gives a laptop, a voucher or money for one. OpenBot finds it on
+official pages, the owner approves it in the admin, and students read it at `/api/aid`.
+
+- Nothing the bot sends reaches students before the owner approves the version they looked
+  at. By itself it can only say how a daily check went: nothing changed, or the page is gone.
+- Its key (`SISWASPECS_AID_KEY` at the bot's side) is another one than for the notices.
+  Neither opens the other's routes, nor the admin's.
+- Open, closed or soon comes from the dates and the day in Malaysia. This API never opens
+  a link it was sent.
+- `aid_rules.py` has the rules for every field, `laptop_aid.py` the list and the decisions,
+  `aid_api.py` the routes. `bot/aid.py` runs at the bot's side; `bot/README.md` has the text
+  to give to OpenBot.
+- Run `2027-01-01_laptop_aid.sql` first.
+- Design: the site repo, `docs/specs/laptop-aid.md`.
 
 ## Partner shops (Rakan)
 

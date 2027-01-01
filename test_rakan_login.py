@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import test_admin  # noqa: F401  sets the env defaults before main is imported
-from test_admin import H, clean, client, close_pool, env, password_hash  # noqa: F401
+from test_admin import H, clean, client, close_pool, env, migrate_from, password_hash  # noqa: F401
 from test_photos import bucket_env, jpeg, run, store  # noqa: F401
 from test_rakan import CONTENT, DETAILS, cards, clock, fresh, make, one, owner  # noqa: F401
 from test_rakan_rules import FORM
@@ -939,13 +939,7 @@ def test_before_the_migration(owner, client):
         assert Browser().post('/forgot', {'phone': '0199999999'}).status_code == 503
         assert owner('/overview').json()['moderation'] is not None
     finally:
-        sql = Path('migrations/2026-12-26_rakan_login.sql').read_text()
-        run(sql)
-        run(sql)  # twice is safe
-        # It put back its own list of log actions; the newest list goes last.
-        for later in sorted(Path('migrations').glob('2026-12-*.sql')):
-            if later.name > '2026-12-26_rakan_login.sql':
-                run(later.read_text())
+        migrate_from('migrations/2026-12-26_rakan_login.sql')
     assert owner('/requests').json() == []
 
 
